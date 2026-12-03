@@ -1,6 +1,7 @@
 """Offline first-install check, run as uid/gid 10001; never prints local paths."""
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -22,6 +23,17 @@ def protected(path: Path, mode: int, directory: bool) -> None:
         and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)),
         "Protected storage ownership/type/mode check failed",
     )
+
+
+def _check_rclone_version(output: bytes) -> tuple[int, int, int]:
+    first = output.partition(b"\n")[0]
+    version = re.fullmatch(rb"rclone v(\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9][A-Za-z0-9.-]*)?", first)
+    if version is None:
+        raise SystemExit("Unrecognized installed rclone version")
+    major, minor, patch = map(int, version.groups())
+    parsed = (major, minor, patch)
+    require(parsed >= (1, 60, 1), "Installed rclone must be at least 1.60.1")
+    return parsed
 
 
 def main() -> None:
@@ -46,10 +58,7 @@ def main() -> None:
     rclone = shutil.which("rclone")
     require(rclone is not None, "Existing host rclone is not on the service PATH")
     result = subprocess.run([rclone, "version"], capture_output=True, timeout=10, check=True)
-    first = result.stdout.splitlines()[0].split()
-    require(len(first) == 2 and first[0] == b"rclone", "Unrecognized installed rclone")
-    version_parts = tuple(int(part) for part in first[1].removeprefix(b"v").split(b".")[:3])
-    require(version_parts >= (1, 60, 1), "Installed rclone must be at least 1.60.1")
+    _check_rclone_version(result.stdout)
     print("Offline checks passed: isolated storage, credential permissions, bundled Python and installed rclone")
 
 

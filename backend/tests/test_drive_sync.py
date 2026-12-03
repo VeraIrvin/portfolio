@@ -326,19 +326,32 @@ def test_invalid_and_partial_exports_never_replace_good_file(worker):
     assert worker.config.destination.read_bytes() == PDF_A
 
 
-def test_rclone_uses_exact_single_object_and_suppresses_stderr(worker, tmp_path, capsys):
+@pytest.mark.parametrize(("hashes", "expected"), [
+    ({"MD5": "a" * 32}, "a" * 32),
+    ({"md5": "A" * 32}, "a" * 32),
+    ({"MD5": "a" * 32, "md5": "A" * 32}, "a" * 32),
+    ({"MD5": "a" * 32, "md5": "b" * 32}, None),
+    ({"sha1": "a" * 40}, None),
+])
+def test_rclone_uses_exact_single_object_and_suppresses_stderr(worker, tmp_path, capsys, hashes, expected):
     executable = tmp_path / "fake-rclone"
     executable.write_text(
         "#!/usr/bin/env python3\nimport json,sys\n"
         "assert sys.argv[1:3] == ['--config', sys.argv[2]]\n"
-        "assert sys.argv[3:] == ['lsjson','synthetic:one.pdf','--stat','--hash']\n"
+        "assert sys.argv[3:7] == ['lsjson','synthetic:one.pdf','--stat','--hash']\n"
+        "assert sys.argv[7:] == ['--contimeout','5s','--timeout','15s','--retries','1','--low-level-retries','1']\n"
         "print('SYNTHETIC PRIVATE STDERR', file=sys.stderr)\n"
-        "print(json.dumps({'Size': 12, 'Hashes': {'MD5': 'a'*32}, 'ModTime': '2026-12-01T10:00:00Z', 'ID': 'id'}))\n"
+        f"print(json.dumps({{'Size': 12, 'Hashes': {hashes!r}, 'ModTime': '2026-12-01T10:00:00Z', 'ID': 'id'}}))\n"
     )
     executable.chmod(0o700)
     config = SyncConfig(worker.config.database, worker.config.destination, "synthetic:one.pdf",
                         tmp_path / "isolated.conf", str(executable))
-    assert Rclone(config).stat()["size"] == 12
+    if expected is None:
+        with pytest.raises(SyncFailure, match="^metadata$"):
+            Rclone(config).stat()
+    else:
+        metadata = Rclone(config).stat()
+        assert (metadata["size"], metadata["md5"]) == (12, expected)
     assert "PRIVATE" not in repr(capsys.readouterr())
 
 

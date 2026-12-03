@@ -134,11 +134,16 @@ class Rclone:
         return [self.config.executable, "--config", str(self.config.rclone_config), *args]
 
     def stat(self) -> dict:
-        raw = _run(self._argv("lsjson", self.config.source, "--stat", "--hash"), limit=65536)
+        raw = _run(self._argv(
+            "lsjson", self.config.source, "--stat", "--hash",
+            "--contimeout", "5s", "--timeout", "15s", "--retries", "1", "--low-level-retries", "1",
+        ), limit=65536)
         try:
             item = json.loads(raw)
             size = item["Size"]
-            md5 = item["Hashes"]["MD5"].lower()
+            # rclone builds differ in hash-name casing. Conflicting MD5 values
+            # are invalid metadata, not a basis for reusing a cached PDF.
+            md5, = {value.lower() for key, value in item["Hashes"].items() if key.casefold() == "md5"}
             modified = item["ModTime"]
             identity = item["ID"]
             if (item.get("IsDir") or type(size) is not int or not 0 < size <= _pdf_limit()
