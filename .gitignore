@@ -1,0 +1,33 @@
+# Original specification and private materials
+/Schedule_Codex_SPEC*.md
+private-input/
+private-fixtures/
+*.pdf
+
+# Runtime state and secrets
+.env
+.env.*
+!/.env.example
+data/
+backups/
+logs/
+*.log
+*.sqlite*
+*.db
+*.db-*
+*.pem
+*.key
+rclone.conf*
+.rclone.conf*
+/infra/.schedule-rollout.*
+
+# Development artifacts
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/

@@ -1,0 +1,44 @@
+[Unit]
+Description=Schedule isolated Drive import
+After=network-online.target
+Wants=network-online.target
+ConditionFileIsExecutable=@RELEASE_ROOT@/current/worker/bin/drive-worker
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=10001
+Group=10001
+UMask=0077
+EnvironmentFile=@WORKER_ENV@
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=@WORKER_STATE_DIR@
+WorkingDirectory=@RELEASE_ROOT@/current/backend
+ExecStart=@RELEASE_ROOT@/current/worker/bin/drive-worker
+ReadWritePaths=@DATA_DIR@ @WORKER_STATE_DIR@
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=on-failure
+RestartSec=60s
+# Logs contain counts/status only; never rclone verbose output or planner text.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

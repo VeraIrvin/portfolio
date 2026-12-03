@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Administrator installs a rendered, root-owned copy as an SSH forced command.
+# Authorized key: restrict,command="/ADMIN/OWNED/RECEIVER" ...
+# Account has no Docker group, sudo, arbitrary shell, forwarding, or service rights.
+set -euo pipefail
+umask 077
+[[ "$EUID" != 0 ]] || exit 1
+read -r action revision digest extra <<< "${SSH_ORIGINAL_COMMAND:-}"
+[[ "$action" == upload && "$revision" =~ ^[0-9a-f]{40}$ && "$digest" =~ ^[0-9a-f]{64}$ && -z "$extra" ]] || exit 2
+cd '@UPLOAD_DIR@'
+[[ ! -e "$revision.tar" ]] || { echo 'Release already uploaded' >&2; exit 1; }
+partial="$(mktemp .incoming.XXXXXXXX)"
+trap 'rm -f "$partial"' EXIT
+# Bound disk usage; this account should also have a host filesystem quota.
+ulimit -f 4194304
+cat > "$partial"
+actual="$(sha256sum "$partial")"
+[[ "${actual%% *}" == "$digest" ]] || { echo 'Release checksum mismatch' >&2; exit 1; }
+# Atomic no-overwrite publication, without extracting any untrusted archive.
+ln "$partial" "$revision.tar"
+echo 'Release uploaded and checksum verified; operator activation required'

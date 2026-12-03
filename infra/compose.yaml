@@ -1,0 +1,46 @@
+services:
+  schedule:
+    build:
+      context: ..
+    ports:
+      - "127.0.0.1:${SCHEDULE_PORT:-8765}:8765"
+    environment:
+      - SCHEDULE_MEETING_MIN_MINUTES
+    volumes:
+      - schedule-data:/app/data
+    read_only: true
+    # Two bounded PDF stages need private scratch; the root filesystem stays read-only.
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=320m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/readyz', timeout=2).close()"
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+    restart: unless-stopped
+  bot:
+    profiles: [bot]
+    build:
+      context: ..
+    command: ["python", "-m", "app.run_owner_bot"]
+    environment:
+      - OWNER_TELEGRAM_ID
+      - TELEGRAM_BOT_TOKEN
+      - SCHEDULE_PUBLIC_URL
+      - SCHEDULE_BOT_CATCH_UP_MINUTES
+      - SCHEDULE_MEETING_MIN_MINUTES
+    volumes:
+      - schedule-data:/app/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+volumes:
+  schedule-data:

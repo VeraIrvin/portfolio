@@ -1,0 +1,619 @@
+"""Read-only single-object transport and private planner snapshot worker."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import resource
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from alembic.util import CommandError
+from sqlalchemy import select, update
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.config import Settings
+from app.db import create_db_engine
+from app.drive_store import snapshots, state
+from app.migration import upgrade_database
+from app.owner_types import OwnerError
+from app.pdf_limits import pdf_max_bytes
+from app.planner_ocr import runtime_signature
+
+MAX_RESULT_BYTES = 8 * 1024 * 1024
+POLL_SECONDS = 60
+RECOGNITION_VERSION = 2
+MAX_OCR_REUSE_BYTES = 512 * 1024
+OCR_ENV = (
+    "SCHEDULE_PLANNER_OCR", "SCHEDULE_PLANNER_TESSERACT",
+    "SCHEDULE_PLANNER_TESSDATA", "SCHEDULE_PLANNER_OCR_LANGUAGES",
+)
+
+
+class SyncFailure(Exception):
+    """Only a fixed diagnostic code may leave the worker."""
+
+
+def _pdf_limit() -> int:
+    try:
+        return pdf_max_bytes()
+    except ValueError:
+        raise SyncFailure("configuration") from None
+
+
+def _validate_source(source: str) -> None:
+    remote, separator, path = source.partition(":")
+    if (not separator or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", remote)
+            or not path.lower().endswith(".pdf") or "\\" in path or ":" in path
+            or any(part in ("", ".", "..") or part.startswith("-") for part in path.split("/"))
+            or any(ord(char) < 32 or ord(char) == 127 or char in "*?[]" for char in path)):
+        raise SyncFailure("configuration")
+
+
+@dataclass(frozen=True)
+class SyncConfig:
+    database: Path
+    destination: Path
+    source: str
+    rclone_config: Path
+    executable: str = "rclone"
+
+    @classmethod
+    def from_env(cls) -> SyncConfig:
+        try:
+            source = os.environ["SCHEDULE_RCLONE_SOURCE"]
+            config = Path(os.environ["SCHEDULE_RCLONE_CONFIG"])
+            destination = Path(os.environ["SCHEDULE_IMPORT_PDF"])
+        except KeyError:
+            raise SyncFailure("configuration") from None
+        _validate_source(source)
+        _pdf_limit()
+        return cls(Settings.from_env().database, destination, source, config)
+
+
+def _limits(output_bytes: int, *, parser: bool = False) -> None:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (output_bytes, output_bytes))
+    resource.setrlimit(resource.RLIMIT_CPU, (45 if parser else 90,) * 2)
+    if parser:
+        resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024 * 1024,) * 2)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def _run(argv: list[str], *, limit: int, parser: bool = False, input_bytes: bytes | None = None) -> bytes:
+    # Disk-backed output is bounded even when an untrusted parser floods stdout.
+    environment = None
+    if parser:
+        # Native releases locate bundled dependencies via PYTHONPATH. No OAuth,
+        # bot tokens, HOME-based configs, or unrelated owner environment is inherited.
+        environment = {
+            "PATH": os.defpath, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+            "PYTHONNOUSERSITE": "1", "SCHEDULE_PDF_MAX_BYTES": str(_pdf_limit()),
+        }
+        if "PYTHONPATH" in os.environ:
+            environment["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        if os.environ.get("SCHEDULE_PLANNER_OCR") == "1":
+            environment.update((name, os.environ[name]) for name in OCR_ENV if name in os.environ)
+    with tempfile.TemporaryFile() as output:
+        try:
+            subprocess.run(
+                argv, input=input_bytes, stdin=subprocess.DEVNULL if input_bytes is None else None,
+                stdout=output, stderr=subprocess.DEVNULL,
+                check=True, timeout=60 if parser else 120, umask=0o077, env=environment,
+                preexec_fn=lambda: _limits(limit, parser=parser),
+            )
+        except subprocess.TimeoutExpired:
+            raise SyncFailure("parser_timeout" if parser else "transport") from None
+        except subprocess.CalledProcessError as exc:
+            raise SyncFailure("parser_resources" if parser and exc.returncode < 0
+                              else "parser" if parser else "transport") from None
+        except (OSError, subprocess.SubprocessError):
+            raise SyncFailure("parser" if parser else "transport") from None
+        if output.tell() > limit:
+            raise SyncFailure("parser" if parser else "transport")
+        output.seek(0)
+        return output.read(limit)
+
+
+class Rclone:
+    def __init__(self, config: SyncConfig):
+        self.config = config
+
+    def _argv(self, *args: str) -> list[str]:
+        return [self.config.executable, "--config", str(self.config.rclone_config), *args]
+
+    def stat(self) -> dict:
+        raw = _run(self._argv("lsjson", self.config.source, "--stat", "--hash"), limit=65536)
+        try:
+            item = json.loads(raw)
+            size = item["Size"]
+            md5 = item["Hashes"]["MD5"].lower()
+            modified = item["ModTime"]
+            identity = item["ID"]
+            if (item.get("IsDir") or type(size) is not int or not 0 < size <= _pdf_limit()
+                    or len(md5) != 32 or any(c not in "0123456789abcdef" for c in md5)
+                    or not isinstance(identity, str) or not identity):
+                raise ValueError
+            _mtime(modified)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise SyncFailure("metadata") from None
+        return {"size": size, "md5": md5, "mtime": modified, "id": identity}
+
+    def fetch(self, path: Path) -> None:
+        # copyto addresses exactly one configured file; never enumerate its parent.
+        limit = _pdf_limit()
+        _run(self._argv("copyto", self.config.source, str(path), "--max-size", str(limit),
+                        "--retries", "1", "--low-level-retries", "1"), limit=limit)
+
+
+def _mtime(value: str) -> datetime:
+    result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if result.tzinfo is None:
+        raise ValueError
+    return result.astimezone(UTC)
+
+
+def horizon(today: date) -> tuple[date, date]:
+    start = today.replace(day=1)
+    month = start.month + 3
+    return start, date(start.year + (month - 1) // 12, (month - 1) % 12 + 1, 1) - timedelta(days=1)
+
+
+def analyze(path: Path, *, horizon_start: date, horizon_end: date, reuse_ocr: dict | None = None) -> dict:
+    argv = [sys.executable, "-m", "app.planner_parser", str(path), horizon_start.isoformat(),
+            horizon_end.isoformat()]
+    evidence = None
+    if reuse_ocr:
+        data = json.dumps(reuse_ocr, ensure_ascii=True, separators=(",", ":")).encode()
+        if len(data) <= MAX_OCR_REUSE_BYTES:
+            argv.append("--reuse-ocr")
+            evidence = data
+    raw = _run(argv, limit=MAX_RESULT_BYTES, parser=True, input_bytes=evidence)
+    try:
+        result = json.loads(raw)
+        if (not isinstance(result, dict) or type(result.get("page_count")) is not int
+                or result["page_count"] < 1 or not isinstance(result.get("months"), list)
+                or not isinstance(result.get("cells"), list)):
+            raise ValueError
+        return result
+    except (ValueError, TypeError):
+        raise SyncFailure("parser") from None
+
+
+def _hashes(path: Path) -> tuple[int, str, str]:
+    if path.is_symlink() or not path.is_file():
+        raise SyncFailure("file")
+    size = path.stat().st_size
+    limit = _pdf_limit()
+    if not 0 < size <= limit:
+        raise SyncFailure("size")
+    sha = hashlib.sha256()
+    md5 = hashlib.md5(usedforsecurity=False)
+    total = 0
+    with path.open("rb") as stream:
+        if stream.read(5) != b"%PDF-":
+            raise SyncFailure("pdf")
+        stream.seek(0)
+        while block := stream.read(128 * 1024):
+            total += len(block)
+            if total > limit:
+                raise SyncFailure("size")
+            sha.update(block)
+            md5.update(block)
+    if total != size:
+        raise SyncFailure("file")
+    return size, md5.hexdigest(), sha.hexdigest()
+
+
+def _file_stamp(path: Path) -> list[int] | None:
+    try:
+        value = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(value.st_mode) or value.st_mode & 0o077:
+        return None
+    return [value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns]
+
+
+@contextmanager
+def owner_lock(database: Path):
+    # Database-local identity makes manual and automatic workers mutually exclusive.
+    descriptor = os.open(str(database.resolve()) + ".sync.lock",
+                         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise SyncFailure("locked")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SyncFailure("locked") from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+class SyncWorker:
+    def __init__(self, config: SyncConfig, *, transport=None, parser=analyze):
+        self.config = config
+        self.transport = transport if transport is not None else Rclone(config)
+        self.parser = parser
+        self.engine = create_db_engine(config.database)
+
+    def close(self) -> None:
+        self.engine.dispose()
+
+    def _read(self) -> dict:
+        with self.engine.connect() as connection:
+            raw = connection.scalar(select(state.c.data).where(state.c.id == 1))
+        return json.loads(raw) if raw else {}
+
+    @staticmethod
+    def _reconcile(connection, payload: dict, sha: str, window: list[str]) -> dict:
+        from app.planner_reconcile import reconcile
+
+        try:
+            return reconcile(connection, payload, "planner", ":".join((sha, *window, str(RECOGNITION_VERSION))))
+        except OwnerError:
+            raise SyncFailure("recognition_configuration") from None
+
+    def _save(
+        self, data: dict, notice: tuple[str, str] | None = None, *,
+        payload: dict | None = None, reprocess: bool = False,
+    ) -> None:
+        from app.sync_notices import enqueue_notice
+
+        with self.engine.begin() as connection:
+            if payload is not None:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                if reprocess:
+                    payload["reprocess"] = True
+                accepted = data["accepted"]
+                result = self._reconcile(connection, payload, accepted["sha256"], accepted["horizon"])
+                if notice or result["added"] or result["updated"] or result.get("new_pending", 0):
+                    key = notice[0] if notice else "sync-horizon:" + ":".join((
+                        accepted["sha256"], *accepted["horizon"], str(RECOGNITION_VERSION),
+                    ))
+                    notice = (key, (
+                        f"Goodnotes: добавлено {result['added']}, изменено {result['updated']}, "
+                        f"ожидают проверки {result['pending']}, конфликтов {result['conflicts']}. /pending"
+                    ) + (" До проверки занятость может отображаться неполно." if result["pending"] else ""))
+                if reprocess:
+                    connection.execute(state.delete().where(state.c.id == 2))
+            connection.execute(insert(state).values(id=1, data=json.dumps(data)).on_conflict_do_update(
+                index_elements=[state.c.id], set_={"data": json.dumps(data)}))
+            if notice:
+                enqueue_notice(connection, *notice)
+
+    def _snapshot(
+        self, path: Path, sha: str, start: date, end: date, *, reprocess: bool = False,
+        ocr_signature: str | None = None, accepted: dict | None = None,
+    ) -> dict:
+        window = [start.isoformat(), end.isoformat()]
+        key = {"sha256": sha, "horizon_start": window[0], "horizon_end": window[1]}
+        reuse = {}
+        with self.engine.connect() as connection:
+            previous = connection.scalar(select(snapshots.c.result).filter_by(**key))
+            payload = json.loads(previous) if previous is not None else None
+            same_policy = (payload is not None and payload.get("recognition_input_version") == RECOGNITION_VERSION
+                           and payload.get("ocr_signature") == ocr_signature)
+            continuation = same_policy and any(c.get("ocr", {}).get("status") == "deferred"
+                                               for c in payload["cells"])
+            if same_policy and not reprocess and not continuation:
+                return payload
+            if ocr_signature is not None:
+                if not same_policy and accepted and accepted.get("ocr_signature") == ocr_signature:
+                    first, last = accepted["horizon"]
+                    raw = connection.scalar(select(snapshots.c.result).filter_by(
+                        sha256=accepted["sha256"], horizon_start=first, horizon_end=last,
+                    ))
+                    payload = json.loads(raw) if raw is not None else None
+                if payload is not None and payload.get("ocr_signature") == ocr_signature and (not reprocess or continuation):
+                    reuse = {cell["ocr_key"]: cell["ocr"] for cell in payload["cells"]
+                             if cell.get("ocr_key") and cell.get("ocr", {}).get("status") in {"read", "uncertain"}}
+        options = {"reuse_ocr": reuse} if reuse else {}
+        result = self.parser(path, horizon_start=start, horizon_end=end, **options)
+        result["ocr_signature"] = ocr_signature
+        result["recognition_input_version"] = RECOGNITION_VERSION
+        with self.engine.begin() as connection:
+            values = {"result": json.dumps(result), "analyzed_at": datetime.now(UTC).isoformat()}
+            connection.execute(insert(snapshots).values(**key, **values).on_conflict_do_update(
+                index_elements=[snapshots.c.sha256, snapshots.c.horizon_start, snapshots.c.horizon_end],
+                set_=values,
+            ))
+        return result
+
+    def _prune(self, data: dict) -> None:
+        cutoff = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+        condition = (snapshots.c.analyzed_at < cutoff) & snapshots.c.result.is_not(None)
+        accepted = data.get("accepted")
+        if accepted:
+            condition &= ~((snapshots.c.sha256 == accepted["sha256"])
+                           & (snapshots.c.horizon_start == accepted["horizon"][0])
+                           & (snapshots.c.horizon_end == accepted["horizon"][1]))
+        if data.get("pending"):
+            condition &= snapshots.c.sha256 != data["pending"]["sha256"]
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA secure_delete = ON")
+            connection.execute(update(snapshots).where(condition).values(result=None))
+
+    def run_once(
+        self, *, today: date | None = None, local: Path | None = None, apply_local: bool = False,
+        reprocess_local: bool = False, owner_import: bool = False,
+    ) -> str:
+        try:
+            with owner_lock(self.config.database):
+                data = self._read()
+                try:
+                    self._prune(data)
+                    ocr_signature = runtime_signature()
+                    start, end = horizon(today or datetime.now(ZoneInfo("Europe/Moscow")).date())
+                    if local is not None:
+                        review_only = owner_import and bool(data.get("source"))
+                        if owner_import:
+                            apply_local = not review_only
+                        if apply_local and data.get("source"):
+                            raise SyncFailure("drive_managed")
+                        # Copy bounded evidence before parsing; manual input never changes Drive state.
+                        expected = _hashes(local)
+                        with tempfile.TemporaryDirectory(prefix="planner-local-") as directory:
+                            staged = Path(directory) / "input.pdf"
+                            with local.open("rb") as source, staged.open("xb") as target:
+                                os.chmod(staged, 0o600)
+                                total = 0
+                                while block := source.read(128 * 1024):
+                                    total += len(block)
+                                    if total > _pdf_limit():
+                                        raise SyncFailure("size")
+                                    target.write(block)
+                            if _hashes(staged) != expected:
+                                raise SyncFailure("file")
+                            # Separate cache identity prevents a review from rewriting accepted Drive evidence.
+                            snapshot_sha = (hashlib.sha256(("manual-review:" + expected[2]).encode()).hexdigest()
+                                            if review_only else expected[2])
+                            payload = self._snapshot(staged, snapshot_sha, start, end,
+                                                     ocr_signature=ocr_signature, reprocess=reprocess_local)
+                        if review_only:
+                            from app.planner_reconcile import reconcile
+
+                            with self.engine.begin() as connection:
+                                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                                try:
+                                    reconcile(connection, payload, "manual-review", expected[2], review_only=True)
+                                except OwnerError:
+                                    raise SyncFailure("recognition_configuration") from None
+                            return "local snapshot reviewed"
+                        if apply_local:
+                            if reprocess_local:
+                                payload["reprocess"] = True
+                            with self.engine.begin() as connection:
+                                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                                self._reconcile(connection, payload, expected[2], [start.isoformat(), end.isoformat()])
+                            return "local snapshot reconciled"
+                        return "local snapshot accepted"
+                    return self._sync(data, start, end, ocr_signature)
+                except (SyncFailure, OSError, SQLAlchemyError) as exc:
+                    code = str(exc) if isinstance(exc, SyncFailure) else "storage"
+                    if local is not None:
+                        return "unavailable: " + code
+                    # Do not accidentally persist a failed final transaction's in-memory acceptance.
+                    data = self._read()
+                    now = datetime.now(UTC).isoformat()
+                    fresh = not data.get("failure_since")
+                    data.update(failure_since=data.get("failure_since") or now,
+                                failure_code=code, failures=data.get("failures", 0) + 1)
+                    self._save(data, ("sync-failure:" + now, "Синхронизация планера недоступна. Последний принятый снимок сохранён.")
+                               if fresh else None)
+                    return "unavailable: " + code
+        except SyncFailure as exc:
+            return "unavailable: " + str(exc)
+        except (OSError, SQLAlchemyError):
+            return "unavailable: storage"
+
+    def _sync(self, data: dict, start: date, end: date, ocr_signature: str | None) -> str:
+        _validate_source(self.config.source)
+        _pdf_limit()
+        identity = hashlib.sha256((self.config.source + "\0" + str(self.config.rclone_config.resolve())).encode()).hexdigest()
+        if data.get("source") not in (None, identity):
+            raise SyncFailure("source_changed")
+        data["source"] = identity
+        window = [start.isoformat(), end.isoformat()]
+        with self.engine.connect() as connection:
+            reprocess = connection.scalar(select(state.c.id).where(state.c.id == 2)) is not None
+        for _attempt in range(3):
+            before = self.transport.stat()
+            if data.get("observed") and _mtime(before["mtime"]) < _mtime(data["observed"]["mtime"]):
+                raise SyncFailure("older_revision")
+            data["observed"] = before
+            accepted = data.get("accepted")
+            pending = data.get("pending")
+            if (not reprocess and accepted and not pending and accepted["fingerprint"] == before
+                    and accepted.get("recognition_version") == RECOGNITION_VERSION
+                    and accepted.get("ocr_signature") == ocr_signature
+                    and accepted["horizon"] == window and accepted.get("file_stamp") is not None
+                    and _file_stamp(self.config.destination) == accepted["file_stamp"]):
+                data.update(last_success=datetime.now(UTC).isoformat(),
+                            failure_since=None, failure_code=None, failures=0)
+                self._save(data)
+                return "unchanged"
+            self._save(data)
+            if pending and pending["fingerprint"] != before:
+                stale = Path(pending["path"])
+                if stale != self.config.destination:
+                    stale.unlink(missing_ok=True)
+                data["pending"] = None
+                pending = None
+            path = None
+            hashes = None
+            # Matching local bytes bootstrap existing installations and recover rename-before-commit.
+            candidates = []
+            if pending and pending["fingerprint"] == before:
+                candidates.append(Path(pending["path"]))
+            candidates.append(self.config.destination)
+            for candidate in candidates:
+                try:
+                    found = _hashes(candidate)
+                    if found[:2] == (before["size"], before["md5"]):
+                        path, hashes = candidate, found
+                        break
+                    if candidate != self.config.destination:
+                        candidate.unlink(missing_ok=True)
+                except (OSError, SyncFailure):
+                    if candidate != self.config.destination:
+                        candidate.unlink(missing_ok=True)
+                    continue
+            if path is None:
+                self.config.destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd, name = tempfile.mkstemp(prefix=".planner-", dir=self.config.destination.parent)
+                os.close(fd)
+                path = Path(name)
+                try:
+                    self.transport.fetch(path)
+                    hashes = _hashes(path)
+                except BaseException:
+                    path.unlink(missing_ok=True)
+                    raise
+            assert hashes is not None
+            data["pending"] = {"fingerprint": before, "path": str(path), "sha256": hashes[2]}
+            self._save(data)
+            after = self.transport.stat()
+            if before != after:
+                if path != self.config.destination:
+                    path.unlink(missing_ok=True)
+                if _mtime(after["mtime"]) > _mtime(before["mtime"]):
+                    data["observed"] = after
+                    self._save(data)
+                continue
+            assert hashes is not None
+            if hashes[:2] != (before["size"], before["md5"]):
+                if path != self.config.destination:
+                    path.unlink(missing_ok=True)
+                raise SyncFailure("hash")
+            sha = hashes[2]
+            payload = self._snapshot(path, sha, start, end, reprocess=reprocess,
+                                     ocr_signature=ocr_signature, accepted=accepted)
+            # Source may change during expensive parsing; never publish a knowingly obsolete export.
+            final = self.transport.stat()
+            if final != before:
+                if path != self.config.destination:
+                    path.unlink(missing_ok=True)
+                data["pending"] = None
+                if _mtime(final["mtime"]) > _mtime(before["mtime"]):
+                    data["observed"] = final
+                    self._save(data)
+                continue
+            if path != self.config.destination:
+                os.chmod(path, 0o600)
+                with path.open("rb") as stream:
+                    os.fsync(stream.fileno())
+                os.replace(path, self.config.destination)
+                directory = os.open(self.config.destination.parent, os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            else:
+                os.chmod(path, 0o600)
+            changed = not accepted or accepted["sha256"] != sha or accepted["horizon"] != window
+            version_changed = not accepted or accepted["sha256"] != sha
+            data.update(accepted={"fingerprint": before, "sha256": sha, "horizon": window,
+                                  "recognition_version": RECOGNITION_VERSION,
+                                  "ocr_signature": ocr_signature,
+                                  "file_stamp": _file_stamp(self.config.destination)},
+                        pending=None, last_success=datetime.now(UTC).isoformat(),
+                        failure_since=None, failure_code=None, failures=0)
+            key = hashlib.sha256((sha + ":" + json.dumps(before, sort_keys=True)).encode()).hexdigest()
+            self._save(data, ("sync-accepted:" + key, "") if version_changed else None,
+                       payload=payload, reprocess=reprocess)
+            if changed:
+                return "accepted"
+            if reprocess or (accepted and accepted.get("ocr_signature") != ocr_signature):
+                return "reprocessed"
+            return "unchanged"
+        raise SyncFailure("unstable_revision")
+
+
+def request_reprocess(database: Path) -> str:
+    engine = create_db_engine(database)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            raw = connection.scalar(select(state.c.data).where(state.c.id == 1))
+            if not raw or not json.loads(raw).get("source"):
+                return "Повторный разбор недоступен: Drive ещё не подключён."
+            connection.execute(insert(state).values(id=2, data="1").on_conflict_do_nothing())
+        return "Повторный разбор запрошен. Worker проверит следующую доступную версию."
+    finally:
+        engine.dispose()
+
+
+def sync_status(database: Path) -> str:
+    engine = create_db_engine(database)
+    try:
+        with engine.connect() as connection:
+            raw = connection.scalar(select(state.c.data).where(state.c.id == 1))
+        data = json.loads(raw) if raw else {}
+        success = data.get("last_success") or "ещё не было"
+        outage = data.get("failure_since")
+        return "Планер: последняя успешная синхронизация — " + success + ("; недоступен с " + outage if outage else "; сбоев не зарегистрировано")
+    except (OSError, SQLAlchemyError):
+        return "Планер: статус синхронизации недоступен"
+    finally:
+        engine.dispose()
+
+
+def main() -> int:
+    argument_parser = argparse.ArgumentParser(description="Read-only private planner sync")
+    argument_parser.add_argument("--once", action="store_true")
+    argument_parser.add_argument("--local", type=Path, help="Analyze local PDF without changing Drive state")
+    argument_parser.add_argument("--apply-local", action="store_true", help="Reconcile a local planner in a non-Drive database")
+    argument_parser.add_argument("--reprocess-local", action="store_true", help="Repeat or continue recognition of a local PDF")
+    arguments = argument_parser.parse_args()
+    if arguments.apply_local and arguments.local is None:
+        argument_parser.error("--apply-local requires --local")
+    if arguments.reprocess_local and arguments.local is None:
+        argument_parser.error("--reprocess-local requires --local")
+    try:
+        if arguments.local:
+            settings = Settings.from_env()
+            config = SyncConfig(settings.database, arguments.local, "", Path("."))
+            config.database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            upgrade_database(config.database)
+        else:
+            config = SyncConfig.from_env()
+        worker = SyncWorker(config)
+    except (CommandError, SQLAlchemyError):
+        print("Planner sync unavailable: storage", file=sys.stderr)
+        return 1
+    except (SyncFailure, OSError):
+        print("Planner sync unavailable: configuration", file=sys.stderr)
+        return 1
+    try:
+        while True:
+            started = time.monotonic()
+            result = worker.run_once(local=arguments.local, apply_local=arguments.apply_local,
+                                     reprocess_local=arguments.reprocess_local)
+            print("Planner sync: " + result, flush=True)
+            if arguments.once or arguments.local:
+                return 1 if result.startswith("unavailable") else 0
+            time.sleep(max(0, POLL_SECONDS - (time.monotonic() - started)))
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        worker.close()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    raise SystemExit(main())

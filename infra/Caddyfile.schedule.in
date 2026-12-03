@@ -1,0 +1,7 @@
+# Import inside the existing site's block only after operator review.
+# @SCHEDULE_PORT@ must match the loopback-only Compose published port.
+@schedule path /schedule /schedule/*
+handle @schedule {
+    reverse_proxy 127.0.0.1:@SCHEDULE_PORT@
+}
+# Do not expose worker, rclone, health/ready, import, or sync routes.

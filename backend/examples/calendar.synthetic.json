@@ -1,0 +1,58 @@
+{
+  "categories": [
+    {
+      "key": "sample-a",
+      "name": "Synthetic category A",
+      "color": "#BFD4E7"
+    },
+    {
+      "key": "sample-b",
+      "name": "Synthetic category B",
+      "color": "#E8C495"
+    },
+    {
+      "key": "sample-c",
+      "name": "Synthetic category C",
+      "color": "#BCCFB7"
+    }
+  ],
+  "routines": [
+    {
+      "key": "sample-first",
+      "category": "sample-a",
+      "weekdays": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "start": "11:15",
+      "end": "16:00",
+      "mode": "work"
+    },
+    {
+      "key": "sample-evening",
+      "category": "sample-b",
+      "weekdays": [
+        0,
+        2,
+        4
+      ],
+      "start": "15:45",
+      "end": "19:30",
+      "trip_policy": "overlap"
+    },
+    {
+      "key": "sample-late",
+      "category": "sample-c",
+      "weekdays": [
+        5
+      ],
+      "start": "23:30",
+      "end": "00:45",
+      "skip_vacation": true,
+      "trip_policy": "day"
+    }
+  ]
+}

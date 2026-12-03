@@ -1,0 +1,33 @@
+# Use only with compose.yaml and a host-local --env-file; never commit that file.
+services:
+  schedule:
+    image: ${SCHEDULE_IMAGE:?Set the verified release image}
+    build: !reset null
+    pull_policy: never
+    user: "10001:10001"
+    entrypoint: ["/bin/sh", "-c", "umask 077; exec \"$$@\"", "--"]
+    command: ["python", "-m", "app.serve"]
+    volumes:
+      - type: bind
+        source: ${SCHEDULE_DATA_DIR:?Set the protected host data directory}
+        target: /app/data
+        bind:
+          create_host_path: false
+    environment:
+      SCHEDULE_DB_PATH: /app/data/schedule.sqlite3
+  bot:
+    image: ${SCHEDULE_IMAGE:?Set the verified release image}
+    build: !reset null
+    pull_policy: never
+    user: "10001:10001"
+    entrypoint: ["/bin/sh", "-c", "umask 077; exec \"$$@\"", "--"]
+    env_file:
+      - ${SCHEDULE_BOT_ENV_FILE:?Set the protected host bot environment file}
+    volumes:
+      - type: bind
+        source: ${SCHEDULE_DATA_DIR:?Set the protected host data directory}
+        target: /app/data
+        bind:
+          create_host_path: false
+    environment: !override
+      SCHEDULE_DB_PATH: /app/data/schedule.sqlite3

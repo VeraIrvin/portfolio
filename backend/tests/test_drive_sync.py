@@ -1,0 +1,534 @@
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+import pymupdf
+import pytest
+from sqlalchemy import func, insert, select, update
+from test_planner_parser import _month
+
+from app.calendar_store import events
+from app.db import Category
+from app.drive_store import snapshots
+from app.drive_sync import (
+    Rclone,
+    SyncConfig,
+    SyncFailure,
+    SyncWorker,
+    analyze,
+    horizon,
+    main,
+    owner_lock,
+    request_reprocess,
+    sync_status,
+)
+from app.migration import upgrade_database
+from app.pdf_limits import pdf_max_bytes
+from app.planner_reconcile import pending, resolve_pending
+from app.sync_notices import notices
+
+TODAY = date(2026, 12, 3)
+PDF_A = b"%PDF-1.7\nsynthetic-version-a\n%%EOF\n"
+PDF_B = b"%PDF-1.7\nsynthetic-version-b\n%%EOF\n"
+
+
+class Transport:
+    def __init__(self):
+        self.body = PDF_A
+        self.identity = "synthetic-id-a"
+        self.modified = "2026-12-01T10:00:00Z"
+        self.downloads = 0
+        self.stats = 0
+        self.after_fetch = None
+        self.offline = False
+
+    def stat(self):
+        self.stats += 1
+        if self.offline:
+            raise SyncFailure("transport")
+        return {
+            "size": len(self.body),
+            "md5": hashlib.md5(self.body, usedforsecurity=False).hexdigest(),
+            "mtime": self.modified,
+            "id": self.identity,
+        }
+
+    def fetch(self, path):
+        self.downloads += 1
+        path.write_bytes(self.body)
+        if self.after_fetch:
+            callback, self.after_fetch = self.after_fetch, None
+            callback()
+
+
+class Parser:
+    def __init__(self):
+        self.calls = 0
+        self.failing = False
+
+    def __call__(self, path, *, horizon_start, horizon_end):
+        self.calls += 1
+        if self.failing:
+            raise SyncFailure("parser")
+        assert path.read_bytes().startswith(b"%PDF-")
+        return {"page_count": 1, "months": [], "cells": [], "status": "pending",
+                "publication_allowed": False, "deletion_allowed": False}
+
+
+@pytest.fixture
+def worker(tmp_path):
+    database = tmp_path / "test.sqlite3"
+    upgrade_database(database)
+    config = SyncConfig(database, tmp_path / "accepted.pdf", "synthetic:one.pdf", tmp_path / "rclone.conf")
+    result = SyncWorker(config, transport=Transport(), parser=Parser())
+    try:
+        yield result
+    finally:
+        result.close()
+
+
+def count_snapshots(worker):
+    with worker.engine.connect() as connection:
+        return connection.scalar(select(func.count()).select_from(snapshots))
+
+
+def test_unchanged_and_identical_replacement_do_not_download_or_reparse(worker):
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert worker.run_once(today=TODAY) == "unchanged"
+    worker.transport.identity = "replacement-id"
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert worker.transport.downloads == worker.parser.calls == 1
+    assert count_snapshots(worker) == 1
+    assert worker._read()["accepted"]["fingerprint"]["id"] == "replacement-id"
+
+
+def test_existing_matching_destination_bootstraps_without_download(worker):
+    worker.config.destination.write_bytes(PDF_A)
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert worker.transport.downloads == 0
+    assert worker.parser.calls == 1
+    assert worker.config.destination.stat().st_mode & 0o777 == 0o600
+
+
+def test_failure_retains_good_file_and_pending_retries_without_download(worker):
+    worker.run_once(today=TODAY)
+    worker.transport.body = PDF_B
+    worker.transport.modified = "2026-12-02T10:00:00Z"
+    worker.parser.failing = True
+    assert worker.run_once(today=TODAY) == "unavailable: parser"
+    assert worker.config.destination.read_bytes() == PDF_A
+    assert count_snapshots(worker) == 1
+    first_outage = worker._read()["failure_since"]
+    assert "недоступен с" in sync_status(worker.config.database)
+    assert worker.run_once(today=TODAY) == "unavailable: parser"
+    assert worker._read()["failure_since"] == first_outage
+    assert worker.transport.downloads == 2
+    worker.parser.failing = False
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert worker.transport.downloads == 2
+    assert worker.config.destination.read_bytes() == PDF_B
+    assert "сбоев не зарегистрировано" in sync_status(worker.config.database)
+
+
+def test_rejects_older_revision_even_after_failed_newer_revision(worker):
+    worker.run_once(today=TODAY)
+    worker.transport.modified = "2026-12-02T10:00:00Z"
+    worker.transport.body = PDF_B
+    worker.parser.failing = True
+    worker.run_once(today=TODAY)
+    worker.transport.modified = "2026-12-01T10:00:00Z"
+    worker.transport.body = PDF_A
+    assert worker.run_once(today=TODAY) == "unavailable: older_revision"
+    assert worker.config.destination.read_bytes() == PDF_A
+
+
+def test_source_changes_during_fetch_retries_instead_of_accepting_old_bytes(worker):
+    def change():
+        worker.transport.body = PDF_B
+        worker.transport.modified = "2026-12-02T10:00:00Z"
+        worker.transport.identity = "replacement"
+    worker.transport.after_fetch = change
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert worker.transport.downloads == 2
+    assert worker.config.destination.read_bytes() == PDF_B
+    assert worker.parser.calls == 1
+
+
+def test_stable_drive_version_is_the_only_one_reconciled(worker):
+    def pdf(text):
+        with pymupdf.open() as document:
+            page = _month(document)
+            page.insert_text((490, 112), text, fontsize=9)
+            return document.tobytes()
+
+    with worker.engine.begin() as connection:
+        connection.execute(insert(Category.__table__).values(
+            slug="synthetic", name="Synthetic", public_color="#123456", blocking=True,
+            duration=30, before=0, after=0,
+        ))
+    worker.transport.body = pdf("09:00 Synthetic")
+    newer = pdf("11:00 Synthetic")
+
+    def parse(path, **window):
+        worker.transport.body = newer
+        worker.transport.modified = "2026-12-02T10:00:00Z"
+        return analyze(path, **window)
+
+    worker.parser = parse
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert worker.transport.downloads == 2
+    with worker.engine.connect() as connection:
+        rows = connection.execute(select(events.c.event_start)).scalars().all()
+        assert [(start.date(), start.hour) for start in rows] == [(date(2027, 1, 1), 8)]
+        assert connection.scalar(select(func.count()).select_from(notices).where(
+            notices.c.key.like("sync-accepted:%"))) == 1
+
+
+def test_requested_reprocess_survives_failure_and_reuses_local_file(worker):
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert "запрошен" in request_reprocess(worker.config.database)
+    worker.parser.failing = True
+    assert worker.run_once(today=TODAY) == "unavailable: parser"
+    worker.parser.failing = False
+    assert worker.run_once(today=TODAY) == "reprocessed"
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert worker.transport.downloads == 1
+    assert worker.parser.calls == 3
+
+
+def test_ocr_continue_reuses_only_definitive_results_and_new_config_bypasses_cache(worker, monkeypatch):
+    settings = "ocr-a"
+    monkeypatch.setattr("app.drive_sync.runtime_signature", lambda: settings)
+    calls = []
+    complete = {"status": "uncertain"}
+
+    def parse(path, *, horizon_start, horizon_end, reuse_ocr=None):
+        calls.append(reuse_ocr)
+        unfinished = {"status": "deferred"} if len(calls) == 1 else complete
+        return {"cells": [
+            {"date": "2026-12-10", "ocr_key": "stable", "ocr": complete},
+            {"date": "2026-12-11", "ocr_key": "later", "ocr": unfinished},
+        ]}
+
+    worker.parser = parse
+    assert worker.run_once(today=TODAY) == "accepted"
+    request_reprocess(worker.config.database)
+    assert worker.run_once(today=TODAY) == "reprocessed"
+    assert worker.run_once(today=TODAY) == "unchanged"
+    settings = "ocr-b"
+    assert worker.run_once(today=TODAY) == "reprocessed"
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert calls == [None, {"stable": complete}, None]
+    assert worker.transport.downloads == 1
+
+    worker.transport.body = PDF_B
+    worker.transport.modified = "2026-12-02T10:00:00Z"
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert calls[-1] == {"stable": complete, "later": complete}
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert len(calls) == 4 and worker.transport.downloads == 2
+
+
+@pytest.mark.skipif(not os.environ.get("SCHEDULE_TEST_TESSERACT"), reason="Local Tesseract smoke not enabled")
+def test_real_tesseract_sticker_only_changes_schedule_after_approval(worker, monkeypatch):
+    monkeypatch.setenv("SCHEDULE_PLANNER_OCR", "1")
+    monkeypatch.setenv("SCHEDULE_PLANNER_OCR_LANGUAGES", "eng")
+    monkeypatch.setenv("SCHEDULE_PLANNER_TESSERACT", os.environ["SCHEDULE_TEST_TESSERACT"])
+    if tessdata := os.environ.get("SCHEDULE_TEST_TESSDATA"):
+        monkeypatch.setenv("SCHEDULE_PLANNER_TESSDATA", tessdata)
+    with pymupdf.open() as graphic:
+        page = graphic.new_page(width=145, height=38)
+        page.insert_text((7, 27), "09:30 Lesson", fontsize=21, fontname="hebo")
+        png = page.get_pixmap(matrix=pymupdf.Matrix(3, 3), colorspace=pymupdf.csGRAY).tobytes("png")
+    with pymupdf.open() as document:
+        _month(document).insert_image(pymupdf.Rect(490, 101, 565, 125), stream=png)
+        worker.transport.body = document.tobytes()
+    with worker.engine.begin() as connection:
+        connection.execute(insert(Category.__table__).values(
+            slug="lesson", name="Lesson", public_color="#123456", blocking=True,
+            duration=30, before=0, after=0,
+        ))
+    worker.parser = analyze
+    assert worker.run_once(today=TODAY) == "accepted"
+    with worker.engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(events)) == 0
+        item = connection.scalar(select(pending.c.id).where(pending.c.kind == "ocr_add"))
+        raw = connection.scalar(select(snapshots.c.result))
+        assert "09:30 Lesson" not in raw
+    assert item is not None
+    resolve_pending(worker.config.database, item, "approve")
+    assert worker.run_once(today=TODAY) == "unchanged"
+    with worker.engine.connect() as connection:
+        start = connection.scalar(select(events.c.event_start))
+        assert (start.date(), start.hour, start.minute) == (date(2027, 1, 1), 6, 30)
+
+
+def test_rename_before_state_commit_recovers_without_reprocessing(worker, monkeypatch):
+    original = worker._save
+
+    def crash(data, notice=None, **kwargs):
+        if notice and notice[0].startswith("sync-accepted:"):
+            raise OSError("synthetic crash")
+        original(data, notice, **kwargs)
+
+    monkeypatch.setattr(worker, "_save", crash)
+    assert worker.run_once(today=TODAY) == "unavailable: storage"
+    assert worker.config.destination.read_bytes() == PDF_A
+    monkeypatch.setattr(worker, "_save", original)
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert worker.transport.downloads == worker.parser.calls == 1
+
+
+def test_horizon_rollover_reuses_pdf_but_creates_new_private_snapshot(worker):
+    worker.run_once(today=TODAY)
+    assert worker.run_once(today=date(2027, 1, 1)) == "accepted"
+    assert worker.transport.downloads == 1
+    assert worker.parser.calls == count_snapshots(worker) == 2
+    assert horizon(TODAY) == (date(2026, 12, 1), date(2027, 2, 28))
+    with worker.engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(notices).where(
+            notices.c.key.like("sync-accepted:%"))) == 1
+
+
+def test_lock_isolated_by_database_and_manual_never_changes_drive_state(worker, tmp_path):
+    with owner_lock(worker.config.database):
+        assert worker.run_once(today=TODAY) == "unavailable: locked"
+        with owner_lock(tmp_path / "other.sqlite3"):
+            pass
+    worker.run_once(today=TODAY)
+    previous = worker._read()
+    local = tmp_path / "manual.pdf"
+    local.write_bytes(PDF_B)
+    assert worker.run_once(today=TODAY, local=local) == "local snapshot accepted"
+    assert worker._read() == previous
+    assert worker.config.destination.read_bytes() == PDF_A
+    assert count_snapshots(worker) == 2
+
+
+def test_invalid_and_partial_exports_never_replace_good_file(worker):
+    worker.run_once(today=TODAY)
+    worker.transport.modified = "2026-12-02T10:00:00Z"
+    worker.transport.body = b"not-a-pdf"
+    assert worker.run_once(today=TODAY) == "unavailable: pdf"
+    assert worker.config.destination.read_bytes() == PDF_A
+    worker.transport.body = PDF_B
+
+    def partial(path):
+        path.write_bytes(PDF_B[:-5])
+    worker.transport.fetch = partial
+    assert worker.run_once(today=TODAY) == "unavailable: hash"
+    assert worker.config.destination.read_bytes() == PDF_A
+
+
+def test_rclone_uses_exact_single_object_and_suppresses_stderr(worker, tmp_path, capsys):
+    executable = tmp_path / "fake-rclone"
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport json,sys\n"
+        "assert sys.argv[1:3] == ['--config', sys.argv[2]]\n"
+        "assert sys.argv[3:] == ['lsjson','synthetic:one.pdf','--stat','--hash']\n"
+        "print('SYNTHETIC PRIVATE STDERR', file=sys.stderr)\n"
+        "print(json.dumps({'Size': 12, 'Hashes': {'MD5': 'a'*32}, 'ModTime': '2026-12-01T10:00:00Z', 'ID': 'id'}))\n"
+    )
+    executable.chmod(0o700)
+    config = SyncConfig(worker.config.database, worker.config.destination, "synthetic:one.pdf",
+                        tmp_path / "isolated.conf", str(executable))
+    assert Rclone(config).stat()["size"] == 12
+    assert "PRIVATE" not in repr(capsys.readouterr())
+
+
+def test_parser_subprocess_rejects_truncated_pdf_and_accepts_real_synthetic_pdf(tmp_path):
+    fitz = pytest.importorskip("pymupdf")
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text((72, 72), "Synthetic non-calendar document")
+    path = tmp_path / "synthetic.pdf"
+    document.save(path)
+    document.close()
+    result = analyze(path, horizon_start=TODAY, horizon_end=date(2027, 2, 28))
+    assert result["page_count"] == 1
+    assert result["publication_allowed"] is False
+    path.write_bytes(b"%PDF-1.7\ntruncated")
+    with pytest.raises(SyncFailure, match="^parser$"):
+        analyze(path, horizon_start=TODAY, horizon_end=date(2027, 2, 28))
+
+
+def test_oversize_local_pdf_is_rejected_without_touching_tracking(worker, tmp_path):
+    local = tmp_path / "oversize.pdf"
+    with local.open("wb") as stream:
+        stream.write(b"%PDF-")
+        stream.truncate(pdf_max_bytes() + 1)
+    assert worker.run_once(today=TODAY, local=local) == "unavailable: size"
+    assert worker._read() == {}
+
+
+def test_post_fetch_outage_reuses_pending_bytes(worker):
+    worker.transport.after_fetch = lambda: setattr(worker.transport, "offline", True)
+    assert worker.run_once(today=TODAY) == "unavailable: transport"
+    worker.transport.offline = False
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert worker.transport.downloads == worker.parser.calls == 1
+
+
+def test_failure_notices_once_per_outage_and_recovery(worker):
+    worker.transport.offline = True
+    worker.run_once(today=TODAY)
+    worker.run_once(today=TODAY)
+    with worker.engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(notices)) == 1
+    worker.transport.offline = False
+    worker.run_once(today=TODAY)
+    worker.transport.offline = True
+    worker.run_once(today=TODAY)
+    with worker.engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(notices).where(
+            notices.c.key.like("sync-failure:%"))) == 2
+
+
+def test_old_payloads_pruned_but_current_snapshot_and_hash_history_retained(worker, tmp_path):
+    worker.run_once(today=TODAY)
+    local = tmp_path / "manual.pdf"
+    local.write_bytes(PDF_B)
+    worker.run_once(today=TODAY, local=local)
+    with worker.engine.begin() as connection:
+        connection.execute(update(snapshots).values(analyzed_at="2020-01-01T00:00:00+00:00"))
+    worker.run_once(today=TODAY)
+    with worker.engine.connect() as connection:
+        rows = connection.execute(select(snapshots.c.sha256, snapshots.c.result)).all()
+    by_hash = dict(rows)
+    assert by_hash[hashlib.sha256(PDF_A).hexdigest()] is not None
+    assert by_hash[hashlib.sha256(PDF_B).hexdigest()] is None
+    assert count_snapshots(worker) == 2
+
+
+def test_unchanged_poll_never_reads_pdf_and_clears_outage(worker, monkeypatch):
+    worker.run_once(today=TODAY)
+    worker.transport.offline = True
+    worker.run_once(today=TODAY)
+    worker.transport.offline = False
+    calls = worker.transport.stats
+
+    def forbidden_read(_path):
+        pytest.fail("unchanged protected PDF must not be rehashed")
+    monkeypatch.setattr("app.drive_sync._hashes", forbidden_read)
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert worker.transport.stats == calls + 1
+    assert worker._read()["failure_since"] is None
+
+
+def test_changed_local_file_stamp_forces_content_verification(worker):
+    worker.run_once(today=TODAY)
+    worker.config.destination.write_bytes(PDF_B)
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert worker.config.destination.read_bytes() == PDF_A
+    assert worker.transport.downloads == 2
+    assert worker.parser.calls == 1
+
+
+@pytest.mark.parametrize("source", [
+    "--config:one.pdf", "synthetic:../one.pdf", "synthetic:folder/../one.pdf",
+    "synthetic:folder//one.pdf", "synthetic:one.txt", "synthetic:folder/",
+    "synthetic:*.pdf", "synthetic:--flag.pdf", ":one.pdf", "one.pdf",
+    "synthetic:one.pdf\\nprivate", "synthetic:folder\\\\one.pdf",
+])
+def test_invalid_source_fails_before_transport(worker, source):
+    config = SyncConfig(worker.config.database, worker.config.destination, source,
+                        worker.config.rclone_config)
+    other = SyncWorker(config, transport=worker.transport, parser=worker.parser)
+    try:
+        assert other.run_once(today=TODAY) == "unavailable: configuration"
+        assert worker.transport.stats == worker.transport.downloads == 0
+    finally:
+        other.close()
+
+
+def test_worker_real_parser_is_private_and_child_gets_only_allowed_environment(worker, monkeypatch, capsys):
+    fitz = pytest.importorskip("pymupdf")
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text((72, 72), "SYNTHETIC PRIVATE CONTENT")
+    worker.transport.body = document.tobytes()
+    document.close()
+    worker.parser = analyze
+    monkeypatch.setenv("SYNTHETIC_SECRET", "not-for-parser")
+    monkeypatch.setenv("PYTHONPATH", str(Path.cwd()))
+    monkeypatch.setenv("SCHEDULE_PLANNER_OCR", "1")
+    monkeypatch.setenv("SCHEDULE_PLANNER_OCR_LANGUAGES", "eng")
+    monkeypatch.setenv("SCHEDULE_PLANNER_TESSERACT", "/synthetic/missing-ocr")
+    monkeypatch.setenv("SCHEDULE_PLANNER_OCR_UNKNOWN", "not-for-parser")
+    original = subprocess.run
+    environments = []
+
+    def capture(*args, **kwargs):
+        environments.append(kwargs["env"])
+        return original(*args, **kwargs)
+    monkeypatch.setattr("app.drive_sync.subprocess.run", capture)
+    assert worker.run_once(today=TODAY) == "accepted"
+    assert worker.transport.downloads == 1
+    with worker.engine.connect() as connection:
+        result = json.loads(connection.scalar(select(snapshots.c.result)))
+    assert result["status"] == "pending"
+    assert result["publication_allowed"] is result["deletion_allowed"] is False
+    assert environments[0]["PYTHONPATH"] == os.environ["PYTHONPATH"]
+    assert environments[0]["SCHEDULE_PDF_MAX_BYTES"] == str(pdf_max_bytes())
+    assert "SYNTHETIC_SECRET" not in environments[0]
+    assert environments[0]["SCHEDULE_PLANNER_OCR_LANGUAGES"] == "eng"
+    assert environments[0]["SCHEDULE_PLANNER_TESSERACT"] == "/synthetic/missing-ocr"
+    assert "SCHEDULE_PLANNER_OCR_UNKNOWN" not in environments[0]
+    assert "SYNTHETIC PRIVATE CONTENT" not in repr(capsys.readouterr())
+
+
+def test_cli_configuration_error_never_echoes_source_or_path(worker, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["drive_sync", "--once"])
+    monkeypatch.setenv("SCHEDULE_RCLONE_SOURCE", "--SYNTHETIC-SECRET:one.pdf")
+    monkeypatch.setenv("SCHEDULE_RCLONE_CONFIG", "SYNTHETIC-PRIVATE-CONFIG")
+    monkeypatch.setenv("SCHEDULE_IMPORT_PDF", str(worker.config.destination))
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert "SYNTHETIC" not in captured.out + captured.err
+    assert captured.err == "Planner sync unavailable: configuration\n"
+
+
+def test_manual_cli_initializes_a_fresh_database_without_contacting_drive(tmp_path, monkeypatch):
+    fitz = pytest.importorskip("pymupdf")
+    file = tmp_path / "synthetic.pdf"
+    with fitz.open() as document:
+        document.new_page()
+        document.save(file)
+    database = tmp_path / "isolated" / "sample.sqlite3"
+    monkeypatch.setenv("SCHEDULE_DB_PATH", str(database))
+    for name in ("SCHEDULE_RCLONE_SOURCE", "SCHEDULE_RCLONE_CONFIG", "SCHEDULE_IMPORT_PDF"):
+        monkeypatch.delenv(name, raising=False)
+    result = subprocess.run(
+        [sys.executable, "-m", "app.drive_sync", "--local", str(file)],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT COUNT(*) FROM planner_snapshots").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM drive_notices").fetchone() == (0,)
+
+
+def test_polling_measures_sixty_seconds_from_start_of_check(worker, monkeypatch):
+    remaining = []
+
+    def sleep(seconds):
+        remaining.append(seconds)
+        raise KeyboardInterrupt
+
+    marks = iter((1.0, 4.0))
+    monkeypatch.setattr("app.drive_sync.time", type("Clock", (), {
+        "monotonic": staticmethod(lambda: next(marks)),
+        "sleep": staticmethod(sleep),
+    }))
+    monkeypatch.setattr("app.drive_sync.SyncConfig.from_env", lambda: worker.config)
+    monkeypatch.setattr("app.drive_sync.SyncWorker", lambda config: worker)
+    monkeypatch.setattr(worker, "run_once", lambda **kwargs: "unchanged")
+    monkeypatch.setattr(sys, "argv", ["drive_sync"])
+    assert main() == 0
+    assert remaining == [57.0]

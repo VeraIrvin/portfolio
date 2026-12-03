@@ -1,0 +1,552 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from aiogram import Bot
+from aiogram.client.session.base import BaseSession
+from aiogram.methods import AnswerCallbackQuery, SendMessage
+from aiogram.types import Update
+
+from app.calendar_domain import free_spans
+from app.meeting_requests import MeetingError
+from app.owner_bot import build_dispatcher
+from app.owner_types import OwnerError, Preview, Receipt
+from app.run_owner_bot import sync_notice_loop
+from app.sync_notices import Notice
+
+NOW = datetime(2026, 12, 3, 10, tzinfo=timezone.utc)
+OWNER = 700001
+
+
+class LocalSession(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    async def close(self):
+        pass
+
+    async def make_request(self, bot, method, timeout=None):
+        self.calls.append(method)
+        return True
+
+    async def stream_content(self, *args, **kwargs):
+        raise AssertionError("No downloads are allowed")
+        yield b""
+
+
+class Service:
+    def __init__(self):
+        self.calls = []
+        self.revision = 8
+        self.applied = []
+
+    def catalog(self):
+        self.calls.append("catalog")
+        return []
+
+    def snapshot(self, window):
+        self.calls.append("snapshot")
+        return []
+
+    def free(self, window, minutes):
+        self.calls.append(("free", window))
+        return [span for span in free_spans((), window) if span.end - span.start >= timedelta(minutes=minutes)]
+
+    def preview(self, action):
+        self.calls.append("preview")
+        return Preview(self.revision, "Просмотр синтетического изменения", requires_confirmation=True)
+
+    def apply(self, action, *, expected, confirmed=False):
+        if expected != self.revision:
+            raise OwnerError("Расписание изменилось; повторите команду.")
+        assert confirmed
+        self.revision += 1
+        self.applied.append(action)
+        return Receipt(12, "Синтетическое изменение применено")
+
+    def undo(self, change_id=None):
+        self.calls.append(("undo", change_id))
+        return Receipt(13, "Изменение отменено")
+
+
+def message(text="/today", *, sender=OWNER, chat=OWNER, kind="private", **extra):
+    return {"message_id": 1, "date": int(NOW.timestamp()), "chat": {"id": chat, "type": kind}, "from": {"id": sender, "is_bot": False, "first_name": "Synthetic"}, "text": text, **extra}
+
+
+def callback(data="forged", *, sender=OWNER, chat=OWNER, kind="private", inline=False, inaccessible=False):
+    result = {"id": "synthetic-query", "from": {"id": sender, "is_bot": False, "first_name": "Synthetic"}, "chat_instance": "synthetic", "data": data}
+    if inline:
+        result["inline_message_id"] = "synthetic-inline"
+    else:
+        result["message"] = message("button", chat=chat, kind=kind)
+        if inaccessible:
+            result["message"]["date"] = 0
+    return result
+
+
+def harness(now=NOW, **options):
+    service, session, started = Service(), LocalSession(), []
+    bot = Bot("123456:synthetic-offline-token", session=session)
+    dispatcher = build_dispatcher(service, owner_id=OWNER, public_url="https://example.invalid/schedule/", started=lambda: started.append(True), clock=lambda: now, **options)
+    return service, session, started, bot, dispatcher
+
+
+async def feed(bot, dispatcher, **data):
+    await dispatcher.feed_update(bot, Update.model_validate({"update_id": 1, **data}))
+
+
+def sent(session):
+    return [call for call in session.calls if isinstance(call, SendMessage)]
+
+
+def buttons(session):
+    return [item.callback_data for row in sent(session)[-1].reply_markup.inline_keyboard for item in row]
+
+
+def test_planner_decision_requires_private_confirmation_and_cannot_replay():
+    async def scenario():
+        decisions = []
+        _, session, _, bot, dispatcher = harness(
+            pending_page=lambda page: f"Синтетическая очередь, страница {page + 1}",
+            pending_decision=lambda item, decision: decisions.append((item, decision)) or "Решение принято",
+        )
+        await feed(bot, dispatcher, message=message("/pending 2", sender=OWNER + 1))
+        assert not sent(session)
+        await feed(bot, dispatcher, message=message("/pending 2"))
+        assert sent(session)[-1].text.endswith("страница 2")
+        await feed(bot, dispatcher, message=message("/pending 7 delete"))
+        token = buttons(session)[0]
+        assert not decisions
+        await feed(bot, dispatcher, callback_query=callback(token, sender=OWNER + 1))
+        assert not decisions
+        await feed(bot, dispatcher, callback_query=callback(token))
+        await feed(bot, dispatcher, callback_query=callback(token))
+        assert decisions == [(7, "delete")]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("data", [
+    {"message": message(sender=OWNER + 1)},
+    {"message": message(chat=OWNER + 1)},
+    {"message": message(kind="group")},
+    {"message": message(forward_origin={"type": "user", "date": int(NOW.timestamp()), "sender_user": {"id": OWNER, "first_name": "Synthetic", "is_bot": False}})},
+    {"edited_message": message()},
+    {"callback_query": callback(sender=OWNER + 1)},
+    {"callback_query": callback(chat=OWNER + 1)},
+    {"callback_query": callback(kind="group")},
+    {"callback_query": callback(inline=True)},
+    {"callback_query": callback(inaccessible=True)},
+])
+def test_unauthorized_updates_never_reach_service(data):
+    service, session, started, bot, dispatcher = harness()
+    asyncio.run(feed(bot, dispatcher, **data))
+    assert service.calls == []
+    assert session.calls == []
+    assert started == []
+
+
+def test_mini_launch_button_is_only_sent_to_private_owner_chat():
+    async def scenario():
+        url = "https://example.invalid/schedule/mini/"
+        _, session, started, bot, dispatcher = harness(mini_url=url)
+        await feed(bot, dispatcher, message=message("/mini", sender=OWNER + 1))
+        await feed(bot, dispatcher, message=message("/start", kind="group"))
+        assert not session.calls and not started
+        await feed(bot, dispatcher, message=message("/mini"))
+        await feed(bot, dispatcher, message=message("/start"))
+        assert started == [True]
+        for reply in sent(session):
+            button, = reply.reply_markup.inline_keyboard[0]
+            assert button.web_app.url == url and button.callback_data is None
+
+    asyncio.run(scenario())
+
+
+def test_authentication_is_checked_again_for_real_confirmation_token():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/cancel e99"))
+        token = buttons(session)[0]
+        count = len(session.calls)
+        await feed(bot, dispatcher, callback_query=callback(token, sender=OWNER + 1))
+        assert len(session.calls) == count
+        assert service.applied == []
+        await feed(bot, dispatcher, callback_query=callback(token))
+        assert len(service.applied) == 1
+        await feed(bot, dispatcher, callback_query=callback(token))
+        assert len(service.applied) == 1
+        assert "использована" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_dismiss_invalidates_sibling_confirmation():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/cancel e99"))
+        accept, dismiss = buttons(session)
+        await feed(bot, dispatcher, callback_query=callback(dismiss))
+        await feed(bot, dispatcher, callback_query=callback(accept))
+        assert service.applied == []
+        assert "использована" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_revision_change_prevents_application():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/cancel e99"))
+        token = buttons(session)[0]
+        service.revision += 1
+        await feed(bot, dispatcher, callback_query=callback(token))
+        assert service.applied == []
+        assert "изменилось" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_expired_confirmation_cannot_mutate(monkeypatch):
+    tick = [1.0]
+    monkeypatch.setattr("app.owner_bot.monotonic", lambda: tick[0])
+
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/cancel e99"))
+        token = buttons(session)[0]
+        tick[0] += 301
+        await feed(bot, dispatcher, callback_query=callback(token))
+        assert service.applied == []
+        assert "устарела" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_start_subscribes_and_voice_never_downloads():
+    async def scenario():
+        service, session, started, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/start"))
+        assert started == [True]
+        assert all(call.parse_mode is None for call in sent(session))
+        await feed(bot, dispatcher, message=message(text=None, voice={"file_id": "synthetic", "file_unique_id": "synthetic", "duration": 3}))
+        assert "не скачивается" in sent(session)[-1].text
+        assert service.calls == []
+    asyncio.run(scenario())
+
+
+def test_new_rule_is_explicit_and_choices_are_mutually_exclusive():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message('/add "Лаборатория" 2026-12-10 14:00 15:00 before=10 after=20'))
+        remember, once = buttons(session)
+        assert service.applied == []
+        await feed(bot, dispatcher, callback_query=callback(once))
+        confirm = buttons(session)[0]
+        await feed(bot, dispatcher, callback_query=callback(remember))
+        assert "использована" in sent(session)[-1].text
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert service.applied[0].remember is None
+        undo = buttons(session)[0]
+        await feed(bot, dispatcher, callback_query=callback(undo))
+        assert ("undo", 12) in service.calls
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("command", ["/pending", "/sync"])
+def test_future_stage_commands_do_not_claim_success(command):
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message(command))
+        assert service.calls == []
+        assert "не подключена" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_unknown_owner_callback_is_neutral():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, callback_query=callback("owner:guessed"))
+        assert service.calls == []
+        assert isinstance(session.calls[0], AnswerCallbackQuery)
+        assert "неизвестна" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_remember_rule_is_attached_only_after_explicit_choice():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message('/add "Лаборатория" 2026-12-10 14:00 15:00 before=10 after=20'))
+        await feed(bot, dispatcher, callback_query=callback(buttons(session)[0]))
+        assert service.applied == []
+        await feed(bot, dispatcher, callback_query=callback(buttons(session)[0]))
+        assert service.applied[0].remember.name == "Лаборатория"
+        assert service.applied[0].remember.duration == 60
+        assert service.applied[0].remember.after == 20
+    asyncio.run(scenario())
+
+
+def test_default_free_starts_now_not_at_elapsed_week_start():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/free"))
+        text = "\n".join(call.text for call in sent(session))
+        assert "2026-12-03 13:00" in text
+        assert "2026-11-30" not in text
+        assert "2026-12-03 09:00" not in text
+        assert service.calls[0][1].start == NOW
+    asyncio.run(scenario())
+
+
+def test_evening_free_keeps_previous_evening_midnight_tail():
+    async def scenario():
+        now = datetime(2026, 12, 3, 21, 15, tzinfo=timezone.utc)
+        _, session, _, bot, dispatcher = harness(now=now)
+        await feed(bot, dispatcher, message=message("Когда я свободна на этой неделе вечером?"))
+        text = "\n".join(call.text for call in sent(session))
+        assert "2026-12-04 00:15 — 2026-12-04 01:00" in text
+        assert "2026-12-04 18:00" in text
+        assert "2026-12-04 09:00" not in text
+    asyncio.run(scenario())
+
+
+class Requests:
+    def __init__(self):
+        self.item = SimpleNamespace(
+            id=7, name="Synthetic Guest", telegram_username="synthetic_guest",
+            comment="<b>Plain comment</b> & not markup", start=NOW + timedelta(days=1),
+            end=NOW + timedelta(days=1, hours=1), status="pending", version=3, conflict=True,
+        )
+        self.calls = []
+        self.decisions = []
+
+    def list_open(self, page=0):
+        self.calls.append(("list", page))
+        return [self.item] if page == 0 else []
+
+    def get(self, item_id):
+        self.calls.append(("get", item_id))
+        assert item_id == self.item.id
+        return self.item
+
+    def decide(self, item_id, action, *, expected, counter=None):
+        assert item_id == self.item.id
+        if expected != self.item.version:
+            raise MeetingError("stale", "Заявка изменилась. Откройте её заново.")
+        self.decisions.append((item_id, action, expected, counter))
+        self.item.version += 1
+        self.item.status = {"accept": "accepted", "decline": "declined", "counter": "counterproposed"}[action]
+        if counter is not None:
+            self.item.start, self.item.end = counter.start, counter.end
+        return self.item
+
+
+def test_requests_list_detail_and_contact_are_private_plain_text():
+    async def scenario():
+        requests = Requests()
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        await feed(bot, dispatcher, message=message("/requests", sender=OWNER + 1))
+        await feed(bot, dispatcher, message=message("/requests 7", kind="group"))
+        assert requests.calls == []
+        assert not session.calls
+        await feed(bot, dispatcher, message=message("/requests"))
+        assert "/requests 7" in sent(session)[-1].text
+        assert "конфликт" in sent(session)[-1].text
+        await feed(bot, dispatcher, message=message("/requests page 2"))
+        assert requests.calls[-1] == ("list", 1)
+        assert "нет" in sent(session)[-1].text
+        await feed(bot, dispatcher, message=message("/requests 7"))
+        detail = sent(session)[-1]
+        assert detail.parse_mode is None
+        assert "2026-12-04 13:00 — 2026-12-04 14:00 (Москва)" in detail.text
+        assert "Synthetic Guest" in detail.text
+        assert "@synthetic_guest" in detail.text
+        assert requests.item.comment in detail.text
+        assert "https://t.me/synthetic_guest" in detail.text
+        assert "конфликт" in detail.text
+        assert not requests.decisions
+        assert all(call.chat_id == OWNER for call in sent(session))
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("action,index", [("accept", 0), ("decline", 1)])
+def test_request_decisions_confirm_authorization_and_replay(action, index):
+    async def scenario():
+        requests = Requests()
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        await feed(bot, dispatcher, message=message("/requests 7"))
+        choose = buttons(session)[index]
+        count = len(session.calls)
+        await feed(bot, dispatcher, callback_query=callback(choose, sender=OWNER + 1))
+        assert len(session.calls) == count
+        await feed(bot, dispatcher, callback_query=callback(choose))
+        assert not requests.decisions
+        confirm, dismiss = buttons(session)
+        count = len(session.calls)
+        for forged in (callback(confirm, sender=OWNER + 1), callback(confirm, chat=OWNER + 1), callback(confirm, kind="group")):
+            await feed(bot, dispatcher, callback_query=forged)
+        assert len(session.calls) == count
+        assert not requests.decisions
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        await feed(bot, dispatcher, callback_query=callback(dismiss))
+        assert requests.decisions == [(7, action, 3, None)]
+        assert "использована" in sent(session)[-1].text
+        assert all(call.chat_id == OWNER for call in sent(session))
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["choice", "confirmation"])
+def test_changed_request_rejects_stale_buttons(phase):
+    async def scenario():
+        requests = Requests()
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        await feed(bot, dispatcher, message=message("/requests 7"))
+        token = buttons(session)[0]
+        if phase == "confirmation":
+            await feed(bot, dispatcher, callback_query=callback(token))
+            token = buttons(session)[0]
+        requests.item.version += 1
+        await feed(bot, dispatcher, callback_query=callback(token))
+        assert requests.decisions == []
+        assert "изменилась" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_request_counter_is_explicit_confirmed_and_never_messages_guest():
+    async def scenario():
+        requests = Requests()
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        await feed(bot, dispatcher, message=message("/requests 7"))
+        await feed(bot, dispatcher, callback_query=callback(buttons(session)[2]))
+        assert "YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM" in sent(session)[-1].text
+        assert not requests.decisions
+        await feed(bot, dispatcher, message=message("/requests 7 counter 2026-12-10T23:37 2026-12-11T00:42"))
+        confirm = buttons(session)[0]
+        assert not requests.decisions
+        await feed(bot, dispatcher, callback_query=callback(confirm, sender=OWNER + 1))
+        assert not requests.decisions
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert len(requests.decisions) == 1
+        item_id, action, version, span = requests.decisions[0]
+        assert (item_id, action, version) == (7, "counter", 3)
+        assert span.start.isoformat() == "2026-12-10T20:37:00+00:00"
+        assert span.end.isoformat() == "2026-12-10T21:42:00+00:00"
+        result = sent(session)[-2]
+        assert "counterproposed" in result.text
+        assert "Текст для копирования" in result.text
+        assert "2026-12-10 23:37 — 2026-12-11 00:42" in result.text
+        assert "не забронировано" in result.text
+        assert result.parse_mode is None
+        assert result.link_preview_options is not None and result.link_preview_options.is_disabled
+        assert all(call.chat_id == OWNER for call in sent(session))
+    asyncio.run(scenario())
+
+
+def test_expired_request_confirmation_does_not_decide(monkeypatch):
+    tick = [1.0]
+    monkeypatch.setattr("app.owner_bot.monotonic", lambda: tick[0])
+
+    async def scenario():
+        requests = Requests()
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        await feed(bot, dispatcher, message=message("/requests 7"))
+        await feed(bot, dispatcher, callback_query=callback(buttons(session)[0]))
+        token = buttons(session)[0]
+        tick[0] += 301
+        await feed(bot, dispatcher, callback_query=callback(token))
+        assert not requests.decisions
+        assert "устарела" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("command", [
+    "/requests page 0", "/requests 7 accept",
+    "/requests 7 counter 2026-12-10T23:30:01 2026-12-11T00:30",
+    "/requests 7 counter 2026-12-10T23:30+03:00 2026-12-11T00:30",
+])
+def test_invalid_request_commands_never_mutate(command):
+    async def scenario():
+        requests = Requests()
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        await feed(bot, dispatcher, message=message(command))
+        assert not requests.decisions
+        assert sent(session)[-1].reply_markup is None
+    asyncio.run(scenario())
+
+
+def test_request_unvalidated_username_never_becomes_contact_url():
+    async def scenario():
+        requests = Requests()
+        requests.item.telegram_username = "unsafe/name?target=someone"
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        await feed(bot, dispatcher, message=message("/requests 7"))
+        assert "https://t.me/" not in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("code,text", [
+    ("conflict", "Время уже занято. Предложите другое время."),
+    ("unavailable", "Календарь временно недоступен."),
+])
+def test_request_decision_service_errors_stay_private_without_success(code, text):
+    class FailedRequests(Requests):
+        def decide(self, item_id, action, *, expected, counter=None):
+            raise MeetingError(code, text)
+
+    async def scenario():
+        requests = FailedRequests()
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        await feed(bot, dispatcher, message=message("/requests 7"))
+        await feed(bot, dispatcher, callback_query=callback(buttons(session)[0]))
+        token = buttons(session)[0]
+        await feed(bot, dispatcher, callback_query=callback(token))
+        assert sent(session)[-1].text == text
+        assert requests.item.status == "pending"
+        assert all(call.chat_id == OWNER for call in sent(session))
+        await feed(bot, dispatcher, callback_query=callback(token))
+        assert "использована" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_durable_notice_button_reads_fresh_request_only_for_owner(monkeypatch):
+    class Queue:
+        def __init__(self):
+            self.finished = []
+
+        def claim(self, now):
+            return Notice("meeting-request:7", OWNER, "Новая заявка. /requests 7", 1)
+
+        def finish(self, notice, now, *, delivered):
+            self.finished.append(delivered)
+
+    async def scenario():
+        requests, queue = Requests(), Queue()
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
+            with pytest.raises(asyncio.CancelledError):
+                await sync_notice_loop(bot, queue)
+        assert queue.finished == [True]
+        notice = sent(session)[-1]
+        assert "Synthetic Guest" not in notice.text
+        assert requests.item.comment not in notice.text
+        control = notice.reply_markup.inline_keyboard[0][0]
+        assert control.text == "Открыть заявку"
+        assert control.callback_data == "request-view:7"
+        count = len(session.calls)
+        await feed(bot, dispatcher, callback_query=callback(control.callback_data, sender=OWNER + 1))
+        assert len(session.calls) == count
+        assert requests.calls == []
+        requests.item.version += 1
+        await feed(bot, dispatcher, callback_query=callback(control.callback_data))
+        assert requests.calls == [("get", 7)]
+        assert "версия 4" in sent(session)[-1].text
+        assert "Synthetic Guest" in sent(session)[-1].text
+        await feed(bot, dispatcher, callback_query=callback(buttons(session)[0]))
+        await feed(bot, dispatcher, callback_query=callback(buttons(session)[0]))
+        assert requests.decisions == [(7, "accept", 4, None)]
+        await feed(bot, dispatcher, callback_query=callback(control.callback_data))
+        assert "accepted" in sent(session)[-1].text
+        assert sent(session)[-1].reply_markup is None
+        assert all(call.chat_id == OWNER for call in sent(session))
+    asyncio.run(scenario())

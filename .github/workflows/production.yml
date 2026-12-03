@@ -1,0 +1,130 @@
+name: Schedule production upload
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full commit SHA with successful Schedule CI on the default branch
+        required: true
+        type: string
+      run_id:
+        description: Exact successful Schedule CI push run ID containing the tested artifact
+        required: true
+        type: string
+  workflow_run:
+    workflows: [Schedule CI]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: schedule-production-upload
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    if: >-
+      vars.SCHEDULE_PRODUCTION_UPLOAD_ENABLED == 'true' &&
+      github.ref_name == github.event.repository.default_branch &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.SCHEDULE_PRODUCTION_AUTO_UPLOAD == 'true' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == github.event.repository.default_branch))
+    environment: production-upload
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Require the exact successful default-branch push run and artifact
+        id: release
+        uses: actions/github-script@v8
+        env:
+          REQUESTED_REVISION: ${{ inputs.revision || github.event.workflow_run.head_sha }}
+          REQUESTED_RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+        with:
+          script: |
+            const sha = process.env.REQUESTED_REVISION;
+            const runId = process.env.REQUESTED_RUN_ID;
+            if (!/^[0-9a-f]{40}$/.test(sha) || !/^[1-9][0-9]*$/.test(runId) ||
+                !Number.isSafeInteger(Number(runId))) {
+              throw new Error('Full commit SHA and exact CI run ID required');
+            }
+            const {data: workflow} = await github.rest.actions.getWorkflow({
+              ...context.repo, workflow_id: 'ci.yml'
+            });
+            const {data: run} = await github.rest.actions.getWorkflowRun({
+              ...context.repo, run_id: Number(runId)
+            });
+            if (run.workflow_id !== workflow.id || run.status !== 'completed' ||
+                run.conclusion !== 'success' || run.event !== 'push' ||
+                run.head_sha !== sha ||
+                run.head_branch !== context.payload.repository.default_branch ||
+                run.head_repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
+              throw new Error('Exact successful default-branch push CI required');
+            }
+            const name = `schedule-release-${sha}-${run.id}-${run.run_attempt}`;
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              ...context.repo, run_id: run.id, per_page: 100
+            });
+            const matches = artifacts.filter(a => a.name === name && !a.expired);
+            if (matches.length !== 1) throw new Error('Exact tested release artifact unavailable');
+            core.setOutput('sha', sha);
+            core.setOutput('run_id', String(run.id));
+            core.setOutput('artifact_id', String(matches[0].id));
+      - name: Download only the verified run artifact (never rebuild)
+        uses: actions/download-artifact@v5
+        with:
+          artifact-ids: ${{ steps.release.outputs.artifact_id }}
+          run-id: ${{ steps.release.outputs.run_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+      - name: Verify tested release checksum and embedded revision
+        env:
+          REVISION: ${{ steps.release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Do not let a checksum file select arbitrary local paths.
+          [[ "$(wc -l < release.sha256)" == 1 ]]
+          read -r digest file extra < release.sha256
+          [[ "$digest" =~ ^[0-9a-f]{64}$ && "$file" == release.tar && -z "$extra" ]]
+          printf '%s  release.tar\n' "$digest" | sha256sum --check --status
+          [[ "$(tar -xOf release.tar ./REVISION)" == "$REVISION" ]]
+      - name: Upload only through pinned restricted SSH
+        env:
+          REVISION: ${{ steps.release.outputs.sha }}
+          DEPLOY_HOST: ${{ secrets.SCHEDULE_UPLOAD_HOST }}
+          DEPLOY_USER: ${{ secrets.SCHEDULE_UPLOAD_USER }}
+          DEPLOY_PORT: ${{ secrets.SCHEDULE_UPLOAD_PORT }}
+          DEPLOY_KEY: ${{ secrets.SCHEDULE_UPLOAD_KEY }}
+          KNOWN_HOSTS: ${{ secrets.SCHEDULE_UPLOAD_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          read -r digest _ < release.sha256
+          port="${DEPLOY_PORT:-22}"
+          [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$DEPLOY_USER" != root &&
+             "$DEPLOY_HOST" =~ ^[A-Za-z0-9:][A-Za-z0-9.:-]*$ &&
+             -n "$DEPLOY_KEY" && -n "$KNOWN_HOSTS" && "$port" =~ ^[0-9]{1,5}$ ]] || {
+            echo 'Restricted upload configuration is incomplete' >&2; exit 1;
+          }
+          (( 10#$port >= 1 && 10#$port <= 65535 )) || {
+            echo 'Restricted upload port is invalid' >&2; exit 1;
+          }
+          # Only the independently pinned file may authorize the server.
+          ssh -F /dev/null -i "$ssh_dir/key" -p "$port" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o GlobalKnownHostsFile=/dev/null -o VerifyHostKeyDNS=no -o UpdateHostKeys=no \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" -o LogLevel=ERROR \
+            -- "$DEPLOY_USER@$DEPLOY_HOST" "upload $REVISION $digest" < release.tar 2>/dev/null || {
+              echo 'Restricted upload failed (connection details suppressed)' >&2; exit 1;
+            }
+          printf 'Upload verified. Operator activation and Schedule-only smoke remain required.\n'
+      - name: Record release digest (no private runtime data)
+        run: cat release.sha256
