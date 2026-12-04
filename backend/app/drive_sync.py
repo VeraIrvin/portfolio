@@ -53,7 +53,7 @@ FORBIDDEN_REASONS = (
     (re.compile(rb"\b(?:accessNotConfigured|service_disabled|consumer_invalid|api_key_service_blocked)\b", re.I),
      "drive_api_disabled"),
 )
-DRIVE_BACKOFF = frozenset({"rate_limited", "drive_unavailable", "drive_access",
+DRIVE_BACKOFF = frozenset({"rate_limited", "drive_unavailable", "drive_access", "drive_download_failed",
                            "drive_scope", "drive_file_permission", "drive_policy", "drive_api_disabled"})
 RECOGNITION_VERSION = 5
 MAX_OCR_REUSE_BYTES = 512 * 1024
@@ -160,7 +160,8 @@ def _transport_failure(diagnostic) -> str:
     return code
 
 
-def _run(argv: list[str], *, limit: int, parser: bool = False, input_bytes: bytes | None = None) -> bytes:
+def _run(argv: list[str] | tuple[str, ...], *, limit: int, parser: bool = False,
+         input_bytes: bytes | None = None, destination: Path | None = None) -> bytes:
     # Disk-backed output is bounded even when an untrusted parser floods stdout.
     environment = None
     if parser:
@@ -174,8 +175,10 @@ def _run(argv: list[str], *, limit: int, parser: bool = False, input_bytes: byte
             environment["PYTHONPATH"] = os.environ["PYTHONPATH"]
         if os.environ.get("SCHEDULE_PLANNER_OCR") == "1":
             environment.update((name, os.environ[name]) for name in OCR_ENV if name in os.environ)
-    diagnostics = nullcontext(subprocess.DEVNULL) if parser else tempfile.TemporaryFile()
-    with tempfile.TemporaryFile() as output, diagnostics as diagnostic:
+    with (
+        (tempfile.TemporaryFile() if destination is None else destination.open("wb")) as output,
+        (nullcontext(subprocess.DEVNULL) if parser else tempfile.TemporaryFile()) as diagnostic,
+    ):
         try:
             subprocess.run(
                 argv, input=input_bytes, stdin=subprocess.DEVNULL if input_bytes is None else None,
@@ -196,12 +199,14 @@ def _run(argv: list[str], *, limit: int, parser: bool = False, input_bytes: byte
                     elif exc.returncode < 0:
                         code = "rclone_interrupted"
                     else:
-                        code = "drive_download_failed" if argv[3] == "copyto" else "drive_lookup_failed"
+                        code = "drive_download_failed" if destination is not None else "drive_lookup_failed"
             raise SyncFailure(code) from None
         except (OSError, subprocess.SubprocessError):
             raise SyncFailure("parser" if parser else "rclone_runtime") from None
         if output.tell() > limit:
             raise SyncFailure("parser" if parser else "transport")
+        if destination is not None:
+            return b""
         output.seek(0)
         return output.read(limit)
 
@@ -274,10 +279,13 @@ class Rclone:
         return {"size": size, "md5": md5, "mtime": modified, "id": identity}
 
     def fetch(self, path: Path) -> None:
-        # copyto addresses exactly one configured file; never enumerate its parent.
+        # A literal one-entry file list plus no-traverse prevents Cat from
+        # reading sibling files even if the configured path becomes a directory.
+        remote, _, relative = self.config.source.partition(":")
         limit = _pdf_limit()
-        _run(self._argv("copyto", self.config.source, str(path), "--max-size", str(limit),
-                        "--retries", "1", "--low-level-retries", "1", *DRIVE_PACING), limit=limit)
+        _run(self._argv("cat", remote + ":", "--files-from-raw", "-", "--no-traverse",
+                        "--count", str(limit + 1), "--retries", "1", "--low-level-retries", "1", *DRIVE_PACING),
+             limit=limit, input_bytes=(relative + "\n").encode(), destination=path)
 
 
 def _mtime(value: str) -> datetime:
@@ -561,8 +569,7 @@ class SyncWorker:
                     fresh = not data.get("failure_since")
                     limited = code == "rate_limited"
                     if code in DRIVE_BACKOFF:
-                        previous_delay = (data.get("rate_limit_delay", POLL_SECONDS)
-                                          if data.get("failure_code") == code else POLL_SECONDS)
+                        previous_delay = data.get("rate_limit_delay", POLL_SECONDS)
                         delay = min(MAX_RATE_RETRY_SECONDS, 2 * previous_delay)
                         data.update(rate_limit_delay=delay, retry_at=(now + timedelta(seconds=delay)).isoformat())
                     else:

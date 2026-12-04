@@ -449,6 +449,24 @@ def test_rclone_classifies_quota_without_exposing_diagnostics(worker, tmp_path, 
     assert capfd.readouterr() == ("", "")
 
 
+def test_rclone_streams_only_the_literal_pdf_to_staging(worker, tmp_path, capfd):
+    executable = tmp_path / "fake-rclone"
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport sys\n"
+        "assert sys.argv[3:8] == ['cat', 'synthetic:', '--files-from-raw', '-', '--no-traverse']\n"
+        "assert sys.stdin.buffer.read() == b'folder/one file.pdf\\n'\n"
+        f"sys.stdout.buffer.write({PDF_A!r})\n"
+        "print('PRIVATE SYNTHETIC', file=sys.stderr)\n"
+    )
+    executable.chmod(0o700)
+    config = SyncConfig(worker.config.database, worker.config.destination, "synthetic:folder/one file.pdf",
+                        tmp_path / "isolated.conf", str(executable))
+    stage = tmp_path / "stage.pdf"
+    Rclone(config).fetch(stage)
+    assert stage.read_bytes() == PDF_A
+    assert capfd.readouterr() == ("", "")
+
+
 @pytest.mark.parametrize(("remote_settings", "env_override", "uses_alias"), [
     ("type = drive\nscope = drive.readonly\n", None, True),
     ("type = drive\nroot_folder_id = synthetic\n", None, False),
