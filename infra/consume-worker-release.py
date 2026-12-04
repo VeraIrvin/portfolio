@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Consume signed worker releases; installed independently of uploaded code."""
+"""Consume signed worker and app releases; installed independently of uploaded code."""
 
 import argparse
 import datetime as dt
@@ -15,8 +15,11 @@ import tempfile
 from pathlib import Path
 
 MAX_INNER = 256 * 1024 * 1024
-MAX_OUTER = MAX_INNER + 65536
-LIMITS = {"manifest.json": 4096, "manifest.json.sig": 16384, "worker.tar.gz": MAX_INNER}
+MAX_IMAGE = 1200 * 1024 * 1024
+MAX_OUTER = 2 * 1024 * 1024 * 1024
+LIMITS = {"manifest.json": 4096, "manifest.json.sig": 16384,
+          "worker.tar.gz": MAX_INNER, "image.tar": MAX_IMAGE}
+ENTRY_ORDER = tuple(LIMITS)
 DIGEST = re.compile(r"[0-9a-f]{64}")
 NAMESPACE = "schedule-worker-release-v1"
 
@@ -77,7 +80,9 @@ def unpack(source, stage):
             name = name_bytes.decode("ascii")
         except UnicodeError:
             raise Rejected() from None
-        if (name not in LIMITS or name in seen or header[156:157] not in (b"0", b"\0")
+        if (len(seen) >= len(ENTRY_ORDER) or name != ENTRY_ORDER[len(seen)]
+                or header[156:157] not in (b"0", b"\0")
+                or header[257:265] != b"ustar\0" + b"00"
                 or any(header[157:257]) or any(header[345:500])):
             raise Rejected()
         if octal(header[148:156]) != sum(header[:148]) + 256 + sum(header[156:]):
@@ -99,7 +104,7 @@ def unpack(source, stage):
         seen.add(name)
     if "manifest.json" not in seen:
         return False
-    if seen != set(LIMITS):
+    if seen not in (set(ENTRY_ORDER[:3]), set(ENTRY_ORDER)):
         raise Rejected()
     return True
 
@@ -126,14 +131,20 @@ def verify(stage, revision, signers):
     if result.returncode:
         raise Rejected()
     manifest = json.loads(manifest_bytes, object_pairs_hook=unique_object)
-    if not isinstance(manifest, dict) or set(manifest) != {
-        "kind", "repo", "revision", "run", "attempt", "created_at", "sha256"
-    }:
+    if not isinstance(manifest, dict):
         raise Rejected()
-    if (manifest["kind"] != "schedule-worker-v1" or manifest["repo"] != "VeraIrvin/portfolio"
+    app = manifest.get("kind") == "schedule-app-v1"
+    fields = {"kind", "repo", "revision", "run", "attempt", "created_at", "sha256"}
+    if app:
+        fields.add("image_sha256")
+    if set(manifest) != fields or (stage / "image.tar").exists() != app:
+        raise Rejected()
+    if (manifest["kind"] not in ("schedule-worker-v1", "schedule-app-v1")
+            or manifest["repo"] != "VeraIrvin/portfolio"
             or manifest["revision"] != revision
             or any(type(manifest[k]) is not int or manifest[k] <= 0 for k in ("run", "attempt"))
-            or not isinstance(manifest["sha256"], str) or not DIGEST.fullmatch(manifest["sha256"])):
+            or any(not isinstance(manifest[k], str) or not DIGEST.fullmatch(manifest[k])
+                   for k in (("sha256", "image_sha256") if app else ("sha256",)))):
         raise Rejected()
     timestamp = manifest["created_at"]
     if not isinstance(timestamp, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", timestamp):
@@ -142,10 +153,14 @@ def verify(stage, revision, signers):
     age = (dt.datetime.now(dt.UTC) - created).total_seconds()
     if age < -300 or age > 7 * 86400:
         raise Rejected()
-    with (stage / "worker.tar.gz").open("rb") as artifact:
-        digest = hashlib.file_digest(artifact, "sha256").hexdigest()
-    if digest != manifest["sha256"]:
-        raise Rejected()
+    artifacts = [("worker.tar.gz", "sha256")]
+    if app:
+        artifacts.append(("image.tar", "image_sha256"))
+    for name, field in artifacts:
+        with (stage / name).open("rb") as artifact:
+            digest = hashlib.file_digest(artifact, "sha256").hexdigest()
+        if digest != manifest[field]:
+            raise Rejected()
     return manifest
 
 
@@ -217,6 +232,9 @@ def consume(args):
                                 if not unpack(source, stage):
                                     continue
                             manifest = verify(stage, name[:-4], args.allowed_signers)
+                            app = manifest["kind"] == "schedule-app-v1"
+                            if app and not args.app_activator:
+                                raise Rejected()
                             # Remove only the inode copied while holding the receiver's publication lock.
                             current = os.stat(name, dir_fd=incoming_fd, follow_symlinks=False)
                             if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
@@ -225,23 +243,26 @@ def consume(args):
                         if state and (manifest["run"] <= state["run"]
                                       or manifest["created_at"] < state["created_at"]):
                             continue
-                        activator = Path(args.activator).absolute()
+                        activator = Path(args.app_activator if app else args.activator).absolute()
                         with trusted_file(activator) as trusted:
                             if not os.fstat(trusted.fileno()).st_mode & 0o111:
                                 raise Rejected()
+                        command = [str(activator), manifest["revision"], manifest["sha256"],
+                                   str(stage / "worker.tar.gz")]
+                        if app:
+                            command.extend([manifest["image_sha256"], str(stage / "image.tar")])
                         # Commit before invocation: crash/failure must never retry this run.
                         state = save_state(directory, manifest, "pending")
                         result = subprocess.run(
-                            [str(activator), manifest["revision"], manifest["sha256"],
-                             str(stage / "worker.tar.gz")], check=False,
+                            command, check=False,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         )
                         state = save_state(directory, manifest, "completed" if result.returncode == 0 else "failed")
                         if result.returncode:
                             failed = True
-                            print("Worker activation failed", file=sys.stderr)
+                            print(("App" if app else "Worker") + " activation failed", file=sys.stderr)
                         else:
-                            print("Worker activation completed: " + manifest["revision"])
+                            print(("App" if app else "Worker") + " activation completed: " + manifest["revision"])
                     except (Rejected, OSError, ValueError, RecursionError, subprocess.SubprocessError):
                         failed = True
                         print("Worker release rejected", file=sys.stderr)
@@ -257,6 +278,7 @@ def main():
     parser.add_argument("--state-dir", default="/opt/schedule/runtime/ops/worker-auto-state")
     parser.add_argument("--allowed-signers", default="/opt/schedule/runtime/ops/worker-auto/allowed_signers")
     parser.add_argument("--activator", default="/opt/schedule/runtime/ops/worker-auto/activate-worker.sh")
+    parser.add_argument("--app-activator", help="Trusted preinstalled full app activator (disabled by default)")
     try:
         return consume(parser.parse_args())
     except (Rejected, OSError, ValueError, RecursionError):

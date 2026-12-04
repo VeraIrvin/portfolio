@@ -339,3 +339,216 @@ def test_unsafe_local_configuration_refused(tmp_path, fault):
         path = linked
     with pytest.raises(sender.ReleaseError):
         sender.load_config(path)
+
+
+@pytest.mark.parametrize('mode', ['worker', 'app'])
+def test_optional_sender_mode(tmp_path, mode):
+    path, config = local_config(tmp_path)
+    config['mode'] = mode
+    path.write_text(json.dumps(config))
+    assert sender.load_config(path)['mode'] == mode
+
+
+def test_unknown_sender_mode_refused(tmp_path):
+    path, config = local_config(tmp_path)
+    config['mode'] = 'all'
+    path.write_text(json.dumps(config))
+    with pytest.raises(sender.ReleaseError):
+        sender.load_config(path)
+
+
+@pytest.mark.parametrize('path', [
+    'backend/app/main.py', 'frontend/src/app.tsx', 'Dockerfile', 'infra/deploy.sh',
+    'infra/build-worker.sh', 'worker/bin/drive-worker', 'backend/uv.lock',
+])
+def test_app_changes_are_eligible(path):
+    assert sender.check_compare(comparison([{'filename': path}]), BASELINE, REVISION, 'app')
+
+
+@pytest.mark.parametrize('path', [
+    'docs/deployment.md', 'backend/tests/test_app.py', 'frontend/src/app.test.tsx',
+    'frontend/e2e/login.ts', 'infra/test-release.sh',
+])
+def test_app_docs_and_tests_do_not_deploy(path):
+    assert not sender.check_compare(comparison([{'filename': path}]), BASELINE, REVISION, 'app')
+
+
+@pytest.mark.parametrize('path', [
+    '.github/workflows/ci.yml', '.github/workflows/other.yml', 'infra/../secrets',
+])
+def test_app_workflows_and_traversal_require_review(path):
+    with pytest.raises(sender.ReleaseError):
+        sender.check_compare(comparison([{'filename': path}]), BASELINE, REVISION, 'app')
+
+
+def make_full(directory, revision=REVISION, fault=None):
+    directory.mkdir(exist_ok=True)
+    release = directory / 'release.tar'
+    with tarfile.open(release, 'w') as archive:
+        for name, payload in [
+            ('./REVISION', (revision + '\n').encode()),
+            ('./image.tar', b'container image fixture'),
+            ('./infra/activate-app.sh', b'never execute or copy this artifact script'),
+        ]:
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            if fault == 'link' and name == './image.tar':
+                info.type, info.linkname, info.size = tarfile.SYMTYPE, 'elsewhere', 0
+            archive.addfile(info, io.BytesIO(payload))
+            if fault == 'duplicate' and name == './image.tar':
+                archive.addfile(info, io.BytesIO(payload))
+    digest = hashlib.sha256(release.read_bytes()).hexdigest()
+    (directory / 'release.sha256').write_text(f'{digest}  release.tar\n')
+    if fault == 'checksum':
+        with release.open('ab') as stream:
+            stream.write(b'changed')
+
+
+def test_full_release_image_verified_without_extraction(tmp_path):
+    make_full(tmp_path)
+    image, digest = sender.verify_image(tmp_path, REVISION)
+    assert b''.join(sender.file_chunks(*image)) == b'container image fixture'
+    assert digest == hashlib.sha256(b'container image fixture').hexdigest()
+    assert {path.name for path in tmp_path.iterdir()} == {'release.tar', 'release.sha256'}
+
+
+@pytest.mark.parametrize('fault', ['revision', 'link', 'duplicate', 'checksum', 'size'])
+def test_invalid_full_release_refused(tmp_path, monkeypatch, fault):
+    make_full(tmp_path, BASELINE if fault == 'revision' else REVISION, fault)
+    if fault == 'size':
+        monkeypatch.setattr(sender, 'MAX_IMAGE', 1)
+    with pytest.raises(sender.ReleaseError):
+        sender.verify_image(tmp_path, REVISION)
+
+
+@pytest.mark.parametrize('fault', ['attempt', 'run', 'size'])
+def test_full_artifact_requires_same_attempt_and_bound(fault):
+    github = FakeGitHub()
+    artifact = artifact_metadata()
+    artifact['name'] = f'schedule-release-{REVISION}-42-2'
+    if fault == 'attempt':
+        artifact['name'] = f'schedule-release-{REVISION}-42-1'
+    elif fault == 'run':
+        artifact['workflow_run']['id'] = 43
+    else:
+        artifact['size_in_bytes'] = sender.MAX_FULL + 1024 * 1024 + 1
+    github.artifacts.append(artifact)
+    with pytest.raises(sender.ReleaseError):
+        sender.select_artifact(github, github.run, REVISION, NOW, 'release')
+
+
+@pytest.mark.parametrize('stale', [False, True])
+def test_app_promotes_only_signed_image_and_worker(tmp_path, monkeypatch, stale):
+    github = FakeGitHub()
+    created = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    github.run.update(created_at=created, updated_at=created)
+    github.artifacts[0].update(
+        created_at=created,
+        expires_at=(dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+    )
+    artifact = copy.deepcopy(github.artifacts[0])
+    artifact['name'] = f'schedule-release-{REVISION}-42-2'
+    github.artifacts.append(artifact)
+    downloads, uploaded = [], []
+
+    def download(*args):
+        name, directory = args[-3], Path(args[-1])
+        downloads.append(name)
+        if name.startswith('schedule-release-'):
+            make_full(directory)
+            if stale:
+                github.run = {**github.run, 'run_attempt': 3}
+        else:
+            make_worker(directory)
+
+    def command(argv, **kwargs):
+        if argv[0] == 'ssh-keygen':
+            assert argv[4] == sender.NAMESPACE
+            Path(argv[-1] + '.sig').write_bytes(b'signature fixture')
+        else:
+            payload = kwargs['stdin'].read()
+            assert argv[-1] == f'upload {REVISION} {hashlib.sha256(payload).hexdigest()}'
+            with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+                assert archive.getnames() == ['manifest.json', 'manifest.json.sig', 'worker.tar.gz', 'image.tar']
+                manifest = json.load(archive.extractfile('manifest.json'))
+                assert manifest == {
+                    'kind': 'schedule-app-v1', 'repo': sender.REPO, 'revision': REVISION,
+                    'run': 42, 'attempt': 2, 'created_at': created,
+                    'sha256': hashlib.sha256(archive.extractfile('worker.tar.gz').read()).hexdigest(),
+                    'image_sha256': hashlib.sha256(archive.extractfile('image.tar').read()).hexdigest(),
+                }
+                assert archive.extractfile('image.tar').read() == b'container image fixture'
+            uploaded.append(payload)
+        return types.SimpleNamespace(
+            returncode=0, stderr=b'',
+            stdout=b'Release uploaded and checksum verified; operator activation required',
+        )
+
+    monkeypatch.setattr(github, 'command', download)
+    monkeypatch.setattr(sender, 'GitHub', lambda _: github)
+    monkeypatch.setattr(sender.subprocess, 'run', command)
+    config = {'mode': 'app', 'state_dir': str(tmp_path), 'baseline': BASELINE,
+              'signing_key': '/not-used/key', 'upload_argv': ['/usr/bin/ssh', 'schedule-upload@host']}
+    if stale:
+        with pytest.raises(sender.ReleaseError):
+            sender.promote(config)
+    else:
+        assert sender.promote(config) == 'accepted'
+    assert len(downloads) == 2
+    assert bool(uploaded) is not stale
+    assert (tmp_path / 'receipt.json').exists() is not stale
+
+
+def test_reviewed_app_rebaseline_supersedes_older_receipt(tmp_path, monkeypatch):
+    github = FakeGitHub()
+    reviewed = 'c' * 40
+    sender.save_receipt(tmp_path, {'revision': BASELINE})
+    endpoints = []
+
+    def api(endpoint):
+        endpoints.append(endpoint)
+        if endpoint.endswith(f'{BASELINE}...{reviewed}'):
+            return {'status': 'ahead', 'merge_base_commit': {'sha': BASELINE}}
+        if endpoint.endswith(f'{reviewed}...{REVISION}'):
+            result = comparison([{'filename': 'docs/operations/worker.txt'}])
+            result.update(base_commit={'sha': reviewed}, merge_base_commit={'sha': reviewed})
+            return result
+        raise AssertionError(endpoint)
+
+    monkeypatch.setattr(github, 'api', api)
+    monkeypatch.setattr(sender, 'GitHub', lambda _: github)
+    assert sender.promote({'mode': 'app', 'baseline': reviewed, 'state_dir': str(tmp_path)}) == \
+        'unchanged: no app code changes'
+    assert endpoints[-1].endswith(f'{reviewed}...{REVISION}')
+
+
+def test_app_receipt_does_not_block_normal_future_commits(tmp_path, monkeypatch):
+    github = FakeGitHub()
+    submitted = 'c' * 40
+    sender.save_receipt(tmp_path, {'revision': submitted})
+
+    def api(endpoint):
+        if endpoint.endswith(f'{submitted}...{BASELINE}'):
+            return {'status': 'behind', 'merge_base_commit': {'sha': BASELINE}}
+        if endpoint.endswith(f'{submitted}...{REVISION}'):
+            result = comparison([{'filename': 'frontend/src/app.test.tsx'}])
+            result.update(base_commit={'sha': submitted}, merge_base_commit={'sha': submitted})
+            return result
+        raise AssertionError(endpoint)
+
+    monkeypatch.setattr(github, 'api', api)
+    monkeypatch.setattr(sender, 'GitHub', lambda _: github)
+    assert sender.promote({'mode': 'app', 'baseline': BASELINE, 'state_dir': str(tmp_path)}) == \
+        'unchanged: no app code changes'
+
+
+def test_app_without_disk_room_never_downloads(tmp_path, monkeypatch):
+    github = FakeGitHub()
+    monkeypatch.setattr(sender, 'GitHub', lambda _: github)
+    monkeypatch.setattr(sender, 'select_run', lambda *_: github.run)
+    monkeypatch.setattr(sender, 'select_artifact', lambda *args: 'selected-artifact')
+    monkeypatch.setattr(sender.shutil, 'disk_usage', lambda _: types.SimpleNamespace(free=1))
+    monkeypatch.setattr(github, 'command', lambda *_: pytest.fail('must refuse before download'))
+    with pytest.raises(sender.ReleaseError, match='temporary disk space'):
+        sender.promote({'mode': 'app', 'baseline': BASELINE, 'state_dir': str(tmp_path)})
+    assert not (tmp_path / 'receipt.json').exists()

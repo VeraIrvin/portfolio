@@ -9,16 +9,21 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 from pathlib import Path, PurePosixPath
 
 REPO = 'VeraIrvin/portfolio'
 NAMESPACE = 'schedule-worker-release-v1'
 MAX_WORKER = 256 * 1024 * 1024
+MAX_IMAGE = 1200 * 1024 * 1024
+MAX_FULL = MAX_IMAGE + MAX_WORKER + 16 * 1024 * 1024
+MAX_UPLOAD = 2 * 1024 * 1024 * 1024
 MAX_AGE = dt.timedelta(days=7)
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 DIGEST = re.compile(r'[0-9a-f]{64}\Z')
@@ -62,9 +67,9 @@ def load_config(path):
     protected(path)
     require(path.stat().st_size <= 16384, 'Configuration too large')
     config = json.loads(path.read_text())
-    require(isinstance(config, dict) and set(config) == {
+    require(isinstance(config, dict) and set(config) - {'mode'} == {
         'repo', 'gh', 'gh_config_dir', 'state_dir', 'signing_key', 'upload_argv', 'baseline',
-    }, 'Invalid configuration fields')
+    } and config.get('mode', 'worker') in ('worker', 'app'), 'Invalid configuration fields')
     require(config['repo'] == REPO and isinstance(config['baseline'], str)
             and SHA.fullmatch(config['baseline']), 'Invalid repository or baseline')
     for key in ('gh', 'gh_config_dir', 'state_dir', 'signing_key'):
@@ -122,7 +127,7 @@ class GitHub:
 
     def command(self, *args):
         result = subprocess.run([self.config['gh'], *args], env=self.environment,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=600)
         require(result.returncode == 0, 'Authenticated GitHub request failed')
         return result.stdout
 
@@ -162,7 +167,23 @@ def allowed_path(path):
             or path.startswith('docs/'))
 
 
-def check_compare(compare, baseline, revision):
+def app_path(path):
+    if not isinstance(path, str) or any(part in ('', '.', '..') for part in path.split('/')):
+        return False
+    return (allowed_path(path) or path.startswith(('backend/app/', 'backend/tests/', 'frontend/',
+                                                 'worker/', 'infra/'))
+            or path in {'Dockerfile', '.dockerignore', 'Makefile', 'backend/pyproject.toml',
+                        'backend/uv.lock'})
+
+
+def app_payload_path(path):
+    return (app_path(path) and not path.startswith(('docs/', 'backend/tests/', 'frontend/tests/',
+                                                   'frontend/e2e/'))
+            and not path.endswith(('.md', '.rst', '.txt'))
+            and re.search(r'(^|/)(__tests__|tests|test[^/]*|[^/]+\.(test|spec)\.[^/]+)(/|$)', path) is None)
+
+
+def check_compare(compare, baseline, revision, mode='worker'):
     require(compare.get('status') == 'ahead'
             and compare.get('base_commit', {}).get('sha') == baseline
             and compare.get('merge_base_commit', {}).get('sha') == baseline,
@@ -170,11 +191,13 @@ def check_compare(compare, baseline, revision):
     files = compare.get('files')
     require(isinstance(files, list) and 0 < len(files) < 300,
             'Changed-file list missing or potentially truncated')
+    allow = app_path if mode == 'app' else allowed_path
     for change in files:
-        require(allowed_path(change.get('filename'))
-                and ('previous_filename' not in change or allowed_path(change['previous_filename'])),
-                'Candidate changes files outside worker allowlist')
-    return any(worker_path(change['filename']) or worker_path(change.get('previous_filename', '')) for change in files)
+        require(allow(change.get('filename'))
+                and ('previous_filename' not in change or allow(change['previous_filename'])),
+                'Candidate changes files outside release allowlist; review and rebaseline workflow changes')
+    payload = app_payload_path if mode == 'app' else worker_path
+    return any(payload(change['filename']) or payload(change.get('previous_filename', '')) for change in files)
 
 
 def select_run(github, revision, now):
@@ -205,8 +228,8 @@ def validate_run(run, workflow_id, revision, now):
     require(now - MAX_AGE < created <= updated <= now, 'CI run expired or has invalid dates')
 
 
-def select_artifact(github, run, revision, now):
-    name = f'schedule-worker-{revision}-{run["id"]}-{run["run_attempt"]}'
+def select_artifact(github, run, revision, now, kind='worker'):
+    name = f'schedule-{kind}-{revision}-{run["id"]}-{run["run_attempt"]}'
     artifacts = github.pages(f'repos/{REPO}/actions/runs/{run["id"]}/artifacts?per_page=100', 'artifacts')
     matches = [item for item in artifacts if item.get('name') == name]
     require(len(matches) == 1, 'Exact unique worker artifact required')
@@ -219,8 +242,8 @@ def select_artifact(github, run, revision, now):
     require(origin.get('id') == run['id'] and origin.get('head_sha') == revision
             and origin.get('head_branch') == 'main', 'Artifact does not belong to exact CI run')
     require(positive(artifact.get('size_in_bytes'))
-            and artifact['size_in_bytes'] <= MAX_WORKER + 1024 * 1024,
-            'Worker artifact exceeds download size bound')
+            and artifact['size_in_bytes'] <= (MAX_FULL if kind == 'release' else MAX_WORKER) + 1024 * 1024,
+            'Artifact exceeds download size bound')
     return name
 
 
@@ -279,18 +302,122 @@ def verify_worker(directory, revision):
     return digest
 
 
-def build_release(config, directory, run, revision, digest):
+def verify_image(directory, revision):
+    require({item.name for item in directory.iterdir()} == {'release.tar', 'release.sha256'},
+            'Unexpected full artifact contents')
+    release, checksum = directory / 'release.tar', directory / 'release.sha256'
+    require(all(stat.S_ISREG(path.lstat().st_mode) for path in (release, checksum)),
+            'Full artifact must contain regular files')
+    require(0 < release.stat().st_size <= MAX_FULL and checksum.stat().st_size <= 128,
+            'Full artifact exceeds size bound')
+    match = re.fullmatch(r'([0-9a-f]{64})  release\.tar\n', checksum.read_text())
+    require(match is not None, 'Invalid full release checksum')
+    with release.open('rb') as stream:
+        require(hashlib.file_digest(stream, 'sha256').hexdigest() == match[1],
+                'Full release checksum mismatch')
+    found = set()
+    image = None
+    with tarfile.open(release, 'r:') as archive:
+        for count, member in enumerate(archive):
+            require(count < 100000, 'Too many full release entries')
+            name = member.name.removeprefix('./')
+            path = PurePosixPath(name)
+            require(not path.is_absolute() and '..' not in path.parts, 'Unsafe full release path')
+            if name in ('REVISION', 'image.tar'):
+                require(name not in found and member.isreg(), 'Invalid full release entry')
+                found.add(name)
+                if name == 'REVISION':
+                    require(member.size == 41 and archive.extractfile(member).read() ==
+                            (revision + '\n').encode(), 'Embedded full release revision mismatch')
+                else:
+                    require(0 < member.size <= MAX_IMAGE, 'Image exceeds size bound')
+                    image = (release, member.offset_data, member.size)
+        require(found == {'REVISION', 'image.tar'}, 'Missing full release image or revision')
+    digest = hashlib.sha256()
+    for block in file_chunks(*image):
+        digest.update(block)
+    return image, digest.hexdigest()
+
+
+def file_chunks(path, offset, size):
+    with path.open('rb') as stream:
+        stream.seek(offset)
+        while size:
+            block = stream.read(min(size, 1024 * 1024))
+            require(block, 'Truncated release file')
+            size -= len(block)
+            yield block
+
+
+def app_archive(directory, image):
+    # Read image bytes in place from the authenticated full tar; never extract its scripts
+    # or duplicate a gigabyte image/outer tar on the sender's bounded temporary volume.
+    total = 0
+    for name in ('manifest.json', 'manifest.json.sig', 'worker.tar.gz', 'image.tar'):
+        path, offset, size = image if name == 'image.tar' else (
+            directory / name, 0, (directory / name).stat().st_size)
+        info = tarfile.TarInfo(name)
+        info.size, info.mode = size, 0o600
+        yield info.tobuf(format=tarfile.USTAR_FORMAT)
+        yield from file_chunks(path, offset, size)
+        padding = -size % 512
+        if padding:
+            yield b'\0' * padding
+        total += 512 + size + padding
+    yield b'\0' * (1024 + (-(total + 1024) % tarfile.RECORDSIZE))
+
+
+def upload_app(config, revision, digest, directory, image):
+    errors = []
+    read_fd, write_fd = os.pipe()
+
+    def produce():
+        try:
+            with os.fdopen(write_fd, 'wb') as stream:
+                for block in app_archive(directory, image):
+                    stream.write(block)
+        except BrokenPipeError:
+            pass
+        except (ReleaseError, OSError, ValueError, tarfile.TarError, EOFError) as error:
+            errors.append(error)
+
+    producer = threading.Thread(target=produce)
+    with os.fdopen(read_fd, 'rb') as stream:
+        producer.start()
+        try:
+            result = subprocess.run([*config['upload_argv'], f'upload {revision} {digest}'],
+                                    stdin=stream, capture_output=True, check=False, timeout=900)
+        finally:
+            stream.close()
+            producer.join()
+    require(not errors, 'Could not stream app release')
+    return result
+
+
+def build_release(config, directory, run, revision, digest, image=None, image_digest=None):
     manifest = directory / 'manifest.json'
-    manifest.write_text(json.dumps({
-        'kind': 'schedule-worker-v1', 'repo': REPO, 'revision': revision,
+    fields = {
+        'kind': 'schedule-app-v1' if image else 'schedule-worker-v1',
+        'repo': REPO, 'revision': revision,
         'run': run['id'], 'attempt': run['run_attempt'], 'created_at': run['created_at'],
         'sha256': digest,
-    }, sort_keys=True, separators=(',', ':')) + '\n')
+    }
+    if image:
+        fields['image_sha256'] = image_digest
+    manifest.write_text(json.dumps(fields, sort_keys=True, separators=(',', ':')) + '\n')
     signed = subprocess.run(['ssh-keygen', '-Y', 'sign', '-n', NAMESPACE,
                              '-f', config['signing_key'], str(manifest)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30)
     require(signed.returncode == 0, 'Release signing failed')
     archive_path = directory / 'release.tar'
+    if image:
+        digest = hashlib.sha256()
+        size = 0
+        for block in app_archive(directory, image):
+            size += len(block)
+            require(size <= MAX_UPLOAD, 'App release exceeds receiver size bound')
+            digest.update(block)
+        return None, digest.hexdigest()
     with tarfile.open(archive_path, 'w', format=tarfile.USTAR_FORMAT) as archive:
         for name in ('manifest.json', 'manifest.json.sig', 'worker.tar.gz'):
             archive.add(directory / name, arcname=name, recursive=False)
@@ -323,36 +450,64 @@ def promote(config):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 'pending: sender busy'
+        mode = config.get('mode', 'worker')
         baseline = config['baseline']
+        github = GitHub(config)
         receipt = state / 'receipt.json'
         if receipt.exists():
             protected(receipt)
             previous = json.loads(receipt.read_text())
             baseline = previous['revision']
             require(isinstance(baseline, str) and SHA.fullmatch(baseline), 'Invalid submission receipt')
-        github = GitHub(config)
+            if mode == 'app' and baseline != config['baseline']:
+                # Only an explicitly reviewed protected-config baseline may supersede
+                # an older receipt (including workflow changes reviewed by the operator).
+                ancestry = github.api(f'repos/{REPO}/compare/{baseline}...{config["baseline"]}')
+                if ancestry.get('status') == 'ahead':
+                    require(ancestry.get('merge_base_commit', {}).get('sha') == baseline,
+                            'Reviewed baseline is not descended from receipt')
+                    baseline = config['baseline']
+                else:
+                    require(ancestry.get('status') == 'behind'
+                            and ancestry.get('merge_base_commit', {}).get('sha') == config['baseline'],
+                            'Reviewed baseline and receipt are unrelated')
         revision = github.head()
         if revision == baseline:
             return 'unchanged'
         comparison = github.api(f'repos/{REPO}/compare/{baseline}...{revision}')
-        if not check_compare(comparison, baseline, revision):
-            return 'unchanged: no worker code changes'
+        if not check_compare(comparison, baseline, revision, mode):
+            return f'unchanged: no {mode} code changes'
         now = dt.datetime.now(dt.UTC)
         run = select_run(github, revision, now)
         name = select_artifact(github, run, revision, now)
+        full_name = select_artifact(github, run, revision, now, 'release') if mode == 'app' else None
         with tempfile.TemporaryDirectory(prefix='schedule-worker-') as temporary:
             directory = Path(temporary)
+            require(shutil.disk_usage(directory).free >=
+                    (MAX_FULL + MAX_WORKER + 16 * 1024 * 1024 if full_name else 2 * MAX_WORKER),
+                    'Insufficient temporary disk space')
             github.command('run', 'download', str(run['id']), '--repo', REPO,
                            '--name', name, '--dir', str(directory))
             digest = verify_worker(directory, revision)
-            archive, outer_digest = build_release(config, directory, run, revision, digest)
+            image = image_digest = None
+            if full_name:
+                # Only retain the original full tar: image and outer tar are never copied.
+                full = directory / 'full'
+                full.mkdir()
+                github.command('run', 'download', str(run['id']), '--repo', REPO,
+                               '--name', full_name, '--dir', str(full))
+                image, image_digest = verify_image(full, revision)
+            archive, outer_digest = build_release(config, directory, run, revision, digest, image, image_digest)
             current = github.api(f'repos/{REPO}/actions/runs/{run["id"]}')
             validate_run(current, run['workflow_id'], revision, dt.datetime.now(dt.UTC))
             require(current['run_attempt'] == run['run_attempt'], 'CI attempt changed during download')
             require(github.head() == revision, 'Main branch changed before upload')
-            with archive.open('rb') as stream:
-                uploaded = subprocess.run([*config['upload_argv'], f'upload {revision} {outer_digest}'],
-                                          stdin=stream, capture_output=True, check=False)
+            if image:
+                uploaded = upload_app(config, revision, outer_digest, directory, image)
+            else:
+                with archive.open('rb') as stream:
+                    uploaded = subprocess.run([*config['upload_argv'], f'upload {revision} {outer_digest}'],
+                                              stdin=stream, capture_output=True, check=False, timeout=900)
             if uploaded.returncode != 0:
                 if uploaded.stderr.strip() == b'Upload slot occupied; operator review required':
                     return 'pending: upload slot occupied'
@@ -373,7 +528,8 @@ def main(argv=None):
     try:
         print(promote(load_config(args.config)))
         return 0
-    except (ReleaseError, OSError, ValueError, KeyError, TypeError, tarfile.TarError, EOFError):
+    except (ReleaseError, OSError, ValueError, KeyError, TypeError, tarfile.TarError, EOFError,
+            subprocess.TimeoutExpired):
         # Never echo GitHub payloads, subprocess output, paths, or authentication details.
         print('Worker promotion refused; configuration, eligibility, artifact or upload failed', file=sys.stderr)
         return 1
