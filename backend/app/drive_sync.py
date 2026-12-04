@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import fcntl
 import hashlib
 import json
@@ -36,7 +37,7 @@ MAX_RESULT_BYTES = 8 * 1024 * 1024
 POLL_SECONDS = 60
 MAX_RATE_RETRY_SECONDS = 15 * 60
 DRIVE_PACING = ("--tpslimit", "2", "--tpslimit-burst", "1")
-GOOGLE_ERROR = re.compile(rb"googleapi: Error (403|429):([^\r\n]*)", re.I)
+GOOGLE_ERROR = re.compile(rb"googleapi: Error ([1-5][0-9]{2}):", re.I)
 RATE_REASON = re.compile(rb"\b(?:rateLimitExceeded|userRateLimitExceeded)\b", re.I)
 RECOGNITION_VERSION = 5
 MAX_OCR_REUSE_BYTES = 512 * 1024
@@ -97,10 +98,36 @@ def _limits(output_bytes: int, *, parser: bool = False) -> None:
 
 def _transport_failure(diagnostic) -> str:
     diagnostic.seek(0)
-    for match in GOOGLE_ERROR.finditer(diagnostic.read(65536)):
-        if match[1] == b"429" or RATE_REASON.search(match[2]):
-            return "rate_limited"
-    return "transport"
+    # rclone's JSON log keeps the entire upstream error (including its reason)
+    # in one record. Only fixed diagnostic codes leave this process.
+    code = "transport"
+    for line in diagnostic.read(65536).splitlines():
+        try:
+            record = json.loads(line)
+            message = record.get("msg") if isinstance(record, dict) else None
+        except (ValueError, UnicodeError):
+            message = None
+        raw = message.encode("utf-8", errors="replace") if isinstance(message, str) else line
+        match = GOOGLE_ERROR.search(raw)
+        if match:
+            status = match[1]
+            if status == b"429" or (status == b"403" and RATE_REASON.search(raw, match.end())):
+                return "rate_limited"
+            if status in (b"401", b"403", b"404"):
+                code = {b"401": "drive_auth", b"403": "drive_access", b"404": "drive_not_found"}[status]
+            elif status.startswith(b"5"):
+                code = "drive_unavailable"
+        elif code == "transport":
+            lowered = raw.lower()
+            if b"invalid_grant" in lowered or b"invalid_client" in lowered:
+                code = "drive_auth"
+            elif b"unknown flag:" in lowered:
+                code = "rclone_cli"
+            elif b"timeout" in lowered or b"context deadline exceeded" in lowered:
+                code = "drive_timeout"
+            elif b"no such host" in lowered:
+                code = "drive_dns"
+    return code
 
 
 def _run(argv: list[str], *, limit: int, parser: bool = False, input_bytes: bytes | None = None) -> bytes:
@@ -127,24 +154,53 @@ def _run(argv: list[str], *, limit: int, parser: bool = False, input_bytes: byte
                 preexec_fn=lambda: _limits(limit, parser=parser),
             )
         except subprocess.TimeoutExpired:
-            raise SyncFailure("parser_timeout" if parser else "transport") from None
+            raise SyncFailure("parser_timeout" if parser else "drive_timeout") from None
         except subprocess.CalledProcessError as exc:
             code = ("parser_resources" if exc.returncode < 0 else "parser") if parser else _transport_failure(diagnostic)
             raise SyncFailure(code) from None
         except (OSError, subprocess.SubprocessError):
-            raise SyncFailure("parser" if parser else "transport") from None
+            raise SyncFailure("parser" if parser else "rclone_runtime") from None
         if output.tell() > limit:
             raise SyncFailure("parser" if parser else "transport")
         output.seek(0)
         return output.read(limit)
 
 
+def _drive_root_options(config: SyncConfig) -> tuple[str, ...]:
+    # rclone otherwise resolves the canonical My Drive root over the API for
+    # every subprocess. Its Drive backend uses this same alias when a root
+    # lookup returns 404. Preserve all explicit roots, Shared Drives and overrides.
+    remote = config.source.partition(":")[0]
+    profile = configparser.ConfigParser(interpolation=None)
+    try:
+        with config.rclone_config.open(encoding="utf-8") as stream:
+            data = stream.read(65537)
+        if len(data) > 65536:
+            return ()
+        profile.read_string(data)
+    except (OSError, configparser.Error, UnicodeError):
+        return ()
+    if not profile.has_section(remote):
+        return ()
+    settings = profile[remote]
+    options = ("root_folder_id", "team_drive", "resource_key")
+    env_prefixes = ("RCLONE_DRIVE_", f"RCLONE_CONFIG_{remote.upper().replace('-', '_')}_")
+    if settings.get("type") != "drive" or any(
+        settings.get(name) or any(os.environ.get(prefix + name.upper()) for prefix in env_prefixes)
+        for name in options
+    ):
+        return ()
+    return ("--drive-root-folder-id", "root")
+
+
 class Rclone:
     def __init__(self, config: SyncConfig):
         self.config = config
+        self.root_options = _drive_root_options(config)
 
-    def _argv(self, *args: str) -> list[str]:
-        return [self.config.executable, "--config", str(self.config.rclone_config), *args]
+    def _argv(self, *args: str) -> tuple[str, ...]:
+        return (self.config.executable, "--config", str(self.config.rclone_config),
+                *args, "--use-json-log", *self.root_options)
 
     def stat(self) -> dict:
         raw = _run(self._argv(
@@ -529,6 +585,7 @@ class SyncWorker:
                     if candidate != self.config.destination:
                         candidate.unlink(missing_ok=True)
                     continue
+            downloaded = path is None
             if path is None:
                 self.config.destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 fd, name = tempfile.mkstemp(prefix=".planner-", dir=self.config.destination.parent)
@@ -541,20 +598,26 @@ class SyncWorker:
                     path.unlink(missing_ok=True)
                     raise
             assert hashes is not None
-            data["pending"] = {"fingerprint": before, "path": str(path), "sha256": hashes[2]}
+            matches = hashes[:2] == (before["size"], before["md5"])
+            if matches:
+                data["pending"] = {"fingerprint": before, "path": str(path), "sha256": hashes[2]}
+            else:
+                if path != self.config.destination:
+                    path.unlink(missing_ok=True)
+                data["pending"] = None
             self._save(data)
-            after = self.transport.stat()
-            if before != after:
-                if path != self.config.destination:
+            # A fresh download can race an export replacement. Check before
+            # parsing it; already verified local bytes only need the final check.
+            if downloaded:
+                after = self.transport.stat()
+                if after != before:
                     path.unlink(missing_ok=True)
-                if _mtime(after["mtime"]) > _mtime(before["mtime"]):
-                    data["observed"] = after
+                    data["pending"] = None
+                    if _mtime(after["mtime"]) > _mtime(before["mtime"]):
+                        data["observed"] = after
                     self._save(data)
-                continue
-            assert hashes is not None
-            if hashes[:2] != (before["size"], before["md5"]):
-                if path != self.config.destination:
-                    path.unlink(missing_ok=True)
+                    continue
+            if not matches:
                 raise SyncFailure("hash")
             sha = hashes[2]
             payload = self._snapshot(path, sha, start, end, reprocess=reprocess,
@@ -628,8 +691,20 @@ def sync_status(database: Path) -> str:
         data = json.loads(raw) if raw else {}
         success = data.get("last_success") or "ещё не было"
         outage = data.get("failure_since")
-        detail = ("; Google Drive ограничил запросы, следующая попытка не раньше " + data["retry_at"]
-                  if data.get("failure_code") == "rate_limited" and data.get("retry_at") else "")
+        failure = data.get("failure_code")
+        if failure == "rate_limited" and data.get("retry_at"):
+            detail = "; Google Drive ограничил запросы, следующая попытка не раньше " + data["retry_at"]
+        else:
+            detail = {
+                "drive_auth": "; Google не принял авторизацию",
+                "drive_access": "; Google отклонил запрос",
+                "drive_not_found": "; файл не найден или недоступен",
+                "drive_timeout": "; Google Drive не ответил вовремя",
+                "drive_dns": "; не удалось найти сервер Google",
+                "drive_unavailable": "; Google Drive временно недоступен",
+                "rclone_cli": "; rclone не принял параметры запуска",
+                "rclone_runtime": "; не удалось запустить rclone",
+            }.get(failure, "")
         return "Планер: последняя успешная синхронизация — " + success + (
             "; недоступен с " + outage + detail if outage else "; сбоев не зарегистрировано")
     except (OSError, SQLAlchemyError):

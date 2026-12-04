@@ -124,6 +124,7 @@ def test_existing_matching_destination_bootstraps_without_download(worker):
     worker.config.destination.write_bytes(PDF_A)
     assert worker.run_once(today=TODAY) == "accepted"
     assert worker.transport.downloads == 0
+    assert worker.transport.stats == 2  # Resolve the current version and confirm it before acceptance.
     assert worker.parser.calls == 1
     assert worker.config.destination.stat().st_mode & 0o777 == 0o600
 
@@ -394,7 +395,7 @@ def test_rclone_uses_exact_single_object_and_suppresses_stderr(worker, tmp_path,
         "assert sys.argv[1:3] == ['--config', sys.argv[2]]\n"
         "assert sys.argv[3:7] == ['lsjson','synthetic:one.pdf','--stat','--hash']\n"
         "assert sys.argv[7:] == ['--contimeout','5s','--timeout','15s','--retries','1','--low-level-retries','1',"
-        "'--tpslimit','2','--tpslimit-burst','1']\n"
+        "'--tpslimit','2','--tpslimit-burst','1','--use-json-log']\n"
         "print('SYNTHETIC PRIVATE STDERR', file=sys.stderr)\n"
         f"print(json.dumps({{'Size': 12, 'Hashes': {hashes!r}, 'ModTime': '2026-12-01T10:00:00Z', 'ID': 'id'}}))\n"
     )
@@ -414,14 +415,18 @@ def test_rclone_uses_exact_single_object_and_suppresses_stderr(worker, tmp_path,
     ("googleapi: Error 403: Synthetic quota message, rateLimitExceeded", "rate_limited"),
     ("googleapi: Error 403: Synthetic quota message, userRateLimitExceeded", "rate_limited"),
     ("googleapi: Error 429: Synthetic text", "rate_limited"),
-    ("googleapi: Error 403: Access denied, insufficientPermissions", "transport"),
+    ("googleapi: Error 403: Synthetic denial, insufficientPermissions", "drive_access"),
+    ("googleapi: Error 403: Synthetic quota\nReason: rateLimitExceeded, Message: Synthetic", "rate_limited"),
+    ("token refresh failed: invalid_grant", "drive_auth"),
+    ("googleapi: Error 503: Synthetic upstream unavailable", "drive_unavailable"),
+    ("read response: context deadline exceeded", "drive_timeout"),
     ("network error 403; rate limit", "transport"),
 ])
 def test_rclone_classifies_quota_without_exposing_diagnostics(worker, tmp_path, capfd, error, code):
     executable = tmp_path / "fake-rclone"
     executable.write_text(
         "#!/usr/bin/env python3\nimport sys\n"
-        f"print({('PRIVATE SYNTHETIC ' + error)!r}, file=sys.stderr)\n"
+        f"print({json.dumps({'level': 'error', 'msg': 'PRIVATE SYNTHETIC ' + error})!r}, file=sys.stderr)\n"
         "sys.exit(1)\n"
     )
     executable.chmod(0o700)
@@ -431,6 +436,36 @@ def test_rclone_classifies_quota_without_exposing_diagnostics(worker, tmp_path, 
         with pytest.raises(SyncFailure, match=f"^{code}$"):
             operation()
     assert capfd.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(("remote_settings", "env_override", "uses_alias"), [
+    ("type = drive\nscope = drive.readonly\n", None, True),
+    ("type = drive\nroot_folder_id = synthetic\n", None, False),
+    ("type = drive\nteam_drive = synthetic\n", None, False),
+    ("type = drive\nresource_key = synthetic\n", None, False),
+    ("type = drive\n", "RCLONE_CONFIG_SAMPLE_ROOT_FOLDER_ID", False),
+    ("type = drive\n", "RCLONE_DRIVE_TEAM_DRIVE", False),
+    ("type = local\n", None, False),
+])
+def test_drive_root_alias_avoids_api_lookup_without_overriding_scoped_remotes(
+    worker, tmp_path, monkeypatch, remote_settings, env_override, uses_alias,
+):
+    profile = tmp_path / "synthetic.conf"
+    profile.write_text("[sample]\n" + remote_settings)
+    if env_override:
+        monkeypatch.setenv(env_override, "synthetic")
+    config = SyncConfig(worker.config.database, worker.config.destination, "sample:folder/one.pdf", profile)
+    options = []
+
+    def metadata(argv, **kwargs):
+        assert argv[3:7] == ("lsjson", config.source, "--stat", "--hash")
+        options.append(tuple(argv[argv.index("--use-json-log") + 1:]))
+        return json.dumps({"Size": 5, "Hashes": {"MD5": "1" * 32}, "ID": "synthetic",
+                           "ModTime": "2026-01-01T00:00:00Z"}).encode()
+
+    monkeypatch.setattr("app.drive_sync._run", metadata)
+    Rclone(config).stat()
+    assert options == [("--drive-root-folder-id", "root") if uses_alias else ()]
 
 
 def test_rate_limit_respects_persisted_retry_and_recovers_without_redownload(worker, monkeypatch):
