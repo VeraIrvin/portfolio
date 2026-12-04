@@ -29,6 +29,7 @@ from app.drive_sync import (
     request_reprocess,
     sync_status,
 )
+from app.dropbox_transport import DropboxError
 from app.migration import upgrade_database
 from app.pdf_limits import pdf_max_bytes
 from app.planner_reconcile import pending, resolve_pending
@@ -127,6 +128,55 @@ def test_existing_matching_destination_bootstraps_without_download(worker):
     assert worker.transport.stats == 2  # Resolve the current version and confirm it before acceptance.
     assert worker.parser.calls == 1
     assert worker.config.destination.stat().st_mode & 0o777 == 0o600
+
+
+def test_dropbox_link_preserves_drive_snapshot_until_verified_pdf_is_imported(worker, monkeypatch):
+    assert worker.run_once(today=TODAY) == "accepted"
+    original = worker._read()
+    link = {"id": "test-link", "app_key": "test-app", "path": "/test/example.pdf",
+            "verifier": "dummy-verifier", "code": "dummy-code"}
+    finished = []
+
+    class DropboxFixture:
+        downloads = 0
+        available = False
+
+        def stat(self):
+            return {"size": len(PDF_B), "content_hash": hashlib.sha256(hashlib.sha256(PDF_B).digest()).hexdigest(),
+                    "mtime": "2026-12-03T08:00:00Z", "id": "synthetic-dropbox", "rev": "test-revision"}
+
+        def fetch(self, target):
+            self.downloads += 1
+            if not self.available:
+                raise DropboxError("dropbox_auth")
+            target.write_bytes(PDF_B)
+
+    transport = DropboxFixture()
+    monkeypatch.setattr("app.drive_sync.Rclone", lambda _: worker.transport)
+    monkeypatch.setattr("app.drive_sync.Dropbox", lambda *_: transport)
+    monkeypatch.setattr("app.drive_sync.exchange_code", lambda *_: ("synthetic-refresh", "synthetic-account"))
+    monkeypatch.setattr("app.drive_sync.read_link_job", lambda _: None if finished else link)
+    monkeypatch.setattr("app.drive_sync.finish_link_job", lambda _, ident, result: finished.append((ident, result)))
+
+    config = worker.config
+    with closing(SyncWorker(config, parser=worker.parser)) as switched:
+        assert switched.run_once(today=TODAY) == "unavailable: dropbox_auth"
+        assert config.destination.read_bytes() == PDF_A
+        assert switched._read()["source"] == original["source"]
+        private_file = config.rclone_config.parent / "schedule-dropbox.key"
+        assert private_file.stat().st_mode & 0o777 == 0o600
+        assert "synthetic-refresh" not in json.dumps(switched._read())
+    assert finished == [("test-link", "connected")]
+
+    transport.available = True
+    with closing(SyncWorker(config, parser=worker.parser)) as restarted:
+        assert restarted.run_once(today=TODAY) == "accepted"
+        assert config.destination.read_bytes() == PDF_B
+        assert restarted._read()["source"] != original["source"]
+        assert "Планер (Dropbox)" in sync_status(config.database)
+        assert restarted.run_once(today=TODAY) == "unchanged"
+        assert transport.downloads == 2
+        assert worker.parser.calls == 2
 
 
 def test_failure_retains_good_file_and_pending_retries_without_download(worker):

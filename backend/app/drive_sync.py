@@ -9,6 +9,7 @@ import json
 import os
 import re
 import resource
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -28,6 +29,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.config import Settings
 from app.db import create_db_engine
 from app.drive_store import snapshots, state
+from app.dropbox_link import finish_link_job, read_link_job
+from app.dropbox_transport import Dropbox, DropboxError, exchange_code
 from app.migration import upgrade_database
 from app.owner_types import OwnerError
 from app.pdf_limits import pdf_max_bytes
@@ -53,8 +56,11 @@ FORBIDDEN_REASONS = (
     (re.compile(rb"\b(?:accessNotConfigured|service_disabled|consumer_invalid|api_key_service_blocked)\b", re.I),
      "drive_api_disabled"),
 )
-DRIVE_BACKOFF = frozenset({"rate_limited", "drive_unavailable", "drive_access", "drive_download_failed",
-                           "drive_scope", "drive_file_permission", "drive_policy", "drive_api_disabled"})
+RETRYABLE_FAILURES = frozenset({
+    "rate_limited", "drive_unavailable", "drive_access", "drive_download_failed",
+    "drive_scope", "drive_file_permission", "drive_policy", "drive_api_disabled",
+    "dropbox_transport", "dropbox_timeout",
+})
 RECOGNITION_VERSION = 5
 MAX_OCR_REUSE_BYTES = 512 * 1024
 OCR_ENV = (
@@ -322,7 +328,7 @@ def analyze(path: Path, *, horizon_start: date, horizon_end: date, reuse_ocr: di
         raise SyncFailure("parser") from None
 
 
-def _hashes(path: Path) -> tuple[int, str, str]:
+def _hashes(path: Path, *, dropbox: bool = False) -> tuple[int, str, str]:
     if path.is_symlink() or not path.is_file():
         raise SyncFailure("file")
     size = path.stat().st_size
@@ -330,21 +336,31 @@ def _hashes(path: Path) -> tuple[int, str, str]:
     if not 0 < size <= limit:
         raise SyncFailure("size")
     sha = hashlib.sha256()
-    md5 = hashlib.md5(usedforsecurity=False)
+    content = hashlib.sha256() if dropbox else hashlib.md5(usedforsecurity=False)
+    block_size = 4 * 1024 * 1024
+    block_hash = hashlib.sha256() if dropbox else None
     total = 0
     with path.open("rb") as stream:
         if stream.read(5) != b"%PDF-":
             raise SyncFailure("pdf")
         stream.seek(0)
-        while block := stream.read(128 * 1024):
+        while block := stream.read(min(128 * 1024, block_size - total % block_size) if dropbox else 128 * 1024):
             total += len(block)
             if total > limit:
                 raise SyncFailure("size")
             sha.update(block)
-            md5.update(block)
+            if block_hash is None:
+                content.update(block)
+            else:
+                block_hash.update(block)
+                if total % block_size == 0:
+                    content.update(block_hash.digest())
+                    block_hash = hashlib.sha256()
     if total != size:
         raise SyncFailure("file")
-    return size, md5.hexdigest(), sha.hexdigest()
+    if block_hash is not None and total % block_size:
+        content.update(block_hash.digest())
+    return size, content.hexdigest(), sha.hexdigest()
 
 
 def _file_stamp(path: Path) -> list[int] | None:
@@ -387,9 +403,67 @@ class SyncWorker:
         self.transport = transport if transport is not None else Rclone(config)
         self.parser = parser
         self.engine = create_db_engine(config.database)
+        self._dropbox = None
+        self._dropbox_identity = None
+        self._dropbox_settings = (config.rclone_config.parent / "schedule-dropbox.key"
+                                  if transport is None and config.source else None)
 
     def close(self) -> None:
         self.engine.dispose()
+
+    def _select_dropbox(self) -> None:
+        path = self._dropbox_settings
+        if path is None:
+            return
+        job = read_link_job(self.config.database)
+        if job is not None:
+            try:
+                refresh_token, account_id = exchange_code(job["app_key"], job["verifier"], job["code"])
+                credentials = {"app_key": job["app_key"], "refresh_token": refresh_token,
+                               "account_id": account_id, "path": job["path"]}
+                candidate = Dropbox(job["app_key"], refresh_token, job["path"])
+                candidate.stat()  # Do not replace working credentials with an inaccessible path.
+                fd, temporary = tempfile.mkstemp(prefix=".dropbox-", dir=path.parent)
+                try:
+                    with os.fdopen(fd, "w") as stream:
+                        json.dump(credentials, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temporary, path)
+                    directory = os.open(path.parent, os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
+            except DropboxError as error:
+                outcome = "not_found" if str(error) == "dropbox_not_found" else "failed"
+            except OSError:
+                outcome = "failed"
+            else:
+                self._set_dropbox(credentials, candidate)
+                outcome = "connected"
+            finish_link_job(self.config.database, job["id"], outcome)
+        if self._dropbox is None:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd) as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 16384:
+                        raise SyncFailure("dropbox_config")
+                    credentials = json.load(stream)
+                self._set_dropbox(credentials, Dropbox(credentials["app_key"], credentials["refresh_token"],
+                                                       credentials["path"]))
+            except FileNotFoundError:
+                return
+            except (OSError, KeyError, TypeError, ValueError, DropboxError):
+                raise SyncFailure("dropbox_config") from None
+
+    def _set_dropbox(self, credentials: dict, transport) -> None:
+        identity = "\0".join(("dropbox", credentials["account_id"], credentials["path"].casefold()))
+        self._dropbox_identity = hashlib.sha256(identity.encode()).hexdigest()
+        self._dropbox = transport
 
     def _read(self) -> dict:
         with self.engine.connect() as connection:
@@ -509,14 +583,26 @@ class SyncWorker:
         try:
             with owner_lock(self.config.database):
                 data = self._read()
-                if local is None and data.get("retry_at") and datetime.now(UTC) < _mtime(data["retry_at"]):
-                    return "deferred: " + data["failure_code"]
                 try:
+                    if local is None:
+                        self._select_dropbox()
+                        if self._dropbox is not None and data.get("checking_source", data.get("source")) != self._dropbox_identity:
+                            if data.get("pending"):
+                                old_file = Path(data["pending"]["path"])
+                                if old_file != self.config.destination:
+                                    old_file.unlink(missing_ok=True)
+                            data.update(checking_source=self._dropbox_identity, pending=None, observed=None,
+                                        failure_since=None, failure_code=None, failures=0, poll_provider="dropbox")
+                            data.pop("rate_limit_delay", None)
+                            data.pop("retry_at", None)
+                            self._save(data)
+                        if data.get("retry_at") and datetime.now(UTC) < _mtime(data["retry_at"]):
+                            return "deferred: " + data["failure_code"]
                     self._prune(data)
                     ocr_signature = runtime_signature()
                     start, end = horizon(today or datetime.now(ZoneInfo("Europe/Moscow")).date())
                     if local is not None:
-                        review_only = owner_import and bool(data.get("source"))
+                        review_only = owner_import and bool(data.get("source") or data.get("checking_source"))
                         if owner_import:
                             apply_local = not review_only
                         if apply_local and data.get("source"):
@@ -559,8 +645,8 @@ class SyncWorker:
                             return "local snapshot reconciled"
                         return "local snapshot accepted"
                     return self._sync(data, start, end, ocr_signature)
-                except (SyncFailure, OSError, SQLAlchemyError) as exc:
-                    code = str(exc) if isinstance(exc, SyncFailure) else "storage"
+                except (SyncFailure, DropboxError, OSError, SQLAlchemyError, sqlite3.Error) as exc:
+                    code = str(exc) if isinstance(exc, (SyncFailure, DropboxError)) else "storage"
                     if local is not None:
                         return "unavailable: " + code
                     # Do not accidentally persist a failed final transaction's in-memory acceptance.
@@ -568,7 +654,7 @@ class SyncWorker:
                     now = datetime.now(UTC)
                     fresh = not data.get("failure_since")
                     limited = code == "rate_limited"
-                    if code in DRIVE_BACKOFF:
+                    if code in RETRYABLE_FAILURES:
                         previous_delay = data.get("rate_limit_delay", POLL_SECONDS)
                         delay = min(MAX_RATE_RETRY_SECONDS, 2 * previous_delay)
                         data.update(rate_limit_delay=delay, retry_at=(now + timedelta(seconds=delay)).isoformat())
@@ -578,28 +664,35 @@ class SyncWorker:
                     stamp = now.isoformat()
                     data.update(failure_since=data.get("failure_since") or stamp,
                                 failure_code=code, failures=data.get("failures", 0) + 1)
-                    notice = ("Google Drive временно ограничил запросы. Повторю автоматически; "
+                    provider = "Dropbox" if self._dropbox is not None else "Google Drive"
+                    notice = (f"{provider} временно ограничил запросы. Повторю автоматически; "
                               "последний принятый снимок сохранён." if limited else
                               "Синхронизация планера недоступна. Последний принятый снимок сохранён.")
                     self._save(data, ("sync-failure:" + stamp, notice) if fresh else None)
                     return "unavailable: " + code
         except SyncFailure as exc:
             return "unavailable: " + str(exc)
-        except (OSError, SQLAlchemyError):
+        except (OSError, SQLAlchemyError, sqlite3.Error):
             return "unavailable: storage"
 
     def _sync(self, data: dict, start: date, end: date, ocr_signature: str | None) -> str:
         _validate_source(self.config.source)
         _pdf_limit()
-        identity = hashlib.sha256((self.config.source + "\0" + str(self.config.rclone_config.resolve())).encode()).hexdigest()
-        if data.get("source") not in (None, identity):
+        dropbox = self._dropbox is not None
+        transport = self._dropbox if dropbox else self.transport
+        identity = (self._dropbox_identity if dropbox else hashlib.sha256(
+            (self.config.source + "\0" + str(self.config.rclone_config.resolve())).encode()).hexdigest())
+        if data.get("checking_source", data.get("source")) not in (None, identity):
             raise SyncFailure("source_changed")
-        data["source"] = identity
+        # Keep the accepted Drive source until a validated Dropbox PDF is reconciled.
+        if not dropbox:
+            data["source"] = identity
         window = [start.isoformat(), end.isoformat()]
         with self.engine.connect() as connection:
             reprocess = connection.scalar(select(state.c.id).where(state.c.id == 2)) is not None
         for _attempt in range(3):
-            before = self.transport.stat()
+            before = transport.stat()
+            remote_hash = before["content_hash" if dropbox else "md5"]
             if data.get("observed") and _mtime(before["mtime"]) < _mtime(data["observed"]["mtime"]):
                 raise SyncFailure("older_revision")
             data["observed"] = before
@@ -633,8 +726,8 @@ class SyncWorker:
             candidates.append(self.config.destination)
             for candidate in candidates:
                 try:
-                    found = _hashes(candidate)
-                    if found[:2] == (before["size"], before["md5"]):
+                    found = _hashes(candidate, dropbox=dropbox)
+                    if found[:2] == (before["size"], remote_hash):
                         path, hashes = candidate, found
                         break
                     if candidate != self.config.destination:
@@ -650,13 +743,13 @@ class SyncWorker:
                 os.close(fd)
                 path = Path(name)
                 try:
-                    self.transport.fetch(path)
-                    hashes = _hashes(path)
+                    transport.fetch(path)
+                    hashes = _hashes(path, dropbox=dropbox)
                 except BaseException:
                     path.unlink(missing_ok=True)
                     raise
             assert hashes is not None
-            matches = hashes[:2] == (before["size"], before["md5"])
+            matches = hashes[:2] == (before["size"], remote_hash)
             if matches:
                 data["pending"] = {"fingerprint": before, "path": str(path), "sha256": hashes[2]}
             else:
@@ -667,7 +760,7 @@ class SyncWorker:
             # A fresh download can race an export replacement. Check before
             # parsing it; already verified local bytes only need the final check.
             if downloaded:
-                after = self.transport.stat()
+                after = transport.stat()
                 if after != before:
                     path.unlink(missing_ok=True)
                     data["pending"] = None
@@ -681,7 +774,7 @@ class SyncWorker:
             payload = self._snapshot(path, sha, start, end, reprocess=reprocess,
                                      ocr_signature=ocr_signature, accepted=accepted)
             # Source may change during expensive parsing; never publish a knowingly obsolete export.
-            final = self.transport.stat()
+            final = transport.stat()
             if final != before:
                 if path != self.config.destination:
                     path.unlink(missing_ok=True)
@@ -706,7 +799,7 @@ class SyncWorker:
             data.pop("rate_limit_delay", None)
             data.pop("retry_at", None)
             version_changed = not accepted or accepted["sha256"] != sha
-            data.update(accepted={"fingerprint": before, "sha256": sha, "horizon": window,
+            data.update(source=identity, accepted={"fingerprint": before, "sha256": sha, "horizon": window,
                                   "recognition_version": RECOGNITION_VERSION,
                                   "ocr_signature": ocr_signature,
                                   "pdf_path": _preview_path(self.config.database, self.config.destination),
@@ -751,7 +844,16 @@ def sync_status(database: Path) -> str:
         outage = data.get("failure_since")
         failure = data.get("failure_code")
         detail = {
-            "rate_limited": "; Google Drive ограничил запросы",
+            "rate_limited": "; " + ("Dropbox" if data.get("poll_provider") == "dropbox" else "Google Drive")
+            + " ограничил запросы",
+            "dropbox_config": "; настройки Dropbox недоступны",
+            "dropbox_auth": "; Dropbox не принял авторизацию",
+            "dropbox_access": "; Dropbox отклонил запрос",
+            "dropbox_not_found": "; PDF не найден в Dropbox",
+            "dropbox_transport": "; не удалось связаться с Dropbox",
+            "dropbox_timeout": "; Dropbox не ответил вовремя",
+            "dropbox_metadata": "; Dropbox вернул неполные сведения о PDF",
+            "dropbox_changed": "; файл изменился во время скачивания",
             "drive_auth": "; Google не принял авторизацию",
             "drive_access": "; Google отклонил запрос",
             "drive_scope": "; приложению не хватает прав доступа к Google Drive",
@@ -773,7 +875,10 @@ def sync_status(database: Path) -> str:
         }.get(failure, "")
         if data.get("retry_at"):
             detail += "; следующая попытка не раньше " + data["retry_at"]
-        return "Планер: последняя успешная синхронизация — " + success + (
+        accepted_from_dropbox = (data.get("poll_provider") == "dropbox"
+                                 and data.get("source") == data.get("checking_source"))
+        label = "Планер (Dropbox)" if accepted_from_dropbox else "Планер"
+        return label + ": последняя успешная синхронизация — " + success + (
             "; недоступен с " + outage + detail if outage else "; сбоев не зарегистрировано")
     except (OSError, SQLAlchemyError):
         return "Планер: статус синхронизации недоступен"

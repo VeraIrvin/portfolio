@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import asdict
 from datetime import UTC, datetime, time, timedelta
 from datetime import date as Date
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.routing import APIRoute
 from pydantic import (
     AwareDatetime,
@@ -27,6 +28,7 @@ from app import owner_types as domain
 from app.calendar_domain import MOSCOW, Span, local_at
 from app.config import Settings
 from app.drive_sync import request_reprocess, sync_status
+from app.dropbox_link import LinkError, link_status, start_link, submit_code
 from app.meeting_requests import MeetingError, MeetingRequests
 from app.owner_service import OwnerService
 from app.planner_reconcile import pending, resolve_pending
@@ -240,6 +242,10 @@ class OwnerRoute(APIRoute):
                 raise HTTPException(409, str(error)) from None
             except MeetingError as error:
                 raise HTTPException(409, error.message) from None
+            except LinkError as error:
+                raise HTTPException(409, str(error)) from None
+            except sqlite3.Error:
+                raise HTTPException(503, "Dropbox connection temporarily unavailable.") from None
             except SQLAlchemyError:
                 raise HTTPException(503, "Календарь временно недоступен.") from None
         return safe_handler
@@ -247,6 +253,34 @@ class OwnerRoute(APIRoute):
 
 def mini_router(settings: Settings, owner: OwnerService, meetings: MeetingRequests, auth: MiniAuth) -> APIRouter:
     router = APIRouter(prefix="/schedule/api/owner", dependencies=[Depends(auth.require)], route_class=OwnerRoute)
+
+    async def link_body(request: Request, fields: set[str]) -> dict:
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 8192:
+                raise HTTPException(413, "Dropbox request too large.")
+            body.extend(chunk)
+        try:
+            value = json.loads(body)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise HTTPException(422, "Invalid Dropbox request.") from None
+        if not isinstance(value, dict) or set(value) != fields or any(not isinstance(item, str) for item in value.values()):
+            raise HTTPException(422, "Invalid Dropbox request.")
+        return value
+
+    @router.get("/dropbox-link")
+    def dropbox_status():
+        return link_status(settings.database)
+
+    @router.post("/dropbox-link/start")
+    async def dropbox_start(request: Request):
+        body = await link_body(request, {"app_key", "path"})
+        return start_link(settings.database, body["app_key"], body["path"])
+
+    @router.post("/dropbox-link/code")
+    async def dropbox_code(request: Request):
+        body = await link_body(request, {"id", "code"})
+        return submit_code(settings.database, body["id"], body["code"])
 
     @router.get("/calendar")
     def calendar(view: Literal["month", "week"] = "month", date: Day | None = None):

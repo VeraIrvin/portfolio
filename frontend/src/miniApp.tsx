@@ -131,9 +131,62 @@ function OwnerWorkspace({ session }: { session: MiniSession }) {
     </section>
     <section aria-labelledby="sync-heading"><h2 id="sync-heading">Import and sync</h2><pre className="mini-preview">{sync || 'Status unavailable'}</pre><button disabled={busy} onClick={() => setConfirmation({ text: 'Reprocess the current planner snapshot using the shared importer. Ambiguities remain pending for review.', apply: () => session.request('/sync-reprocess', {}) })}>Reprocess snapshot</button>
       <form onSubmit={event => { event.preventDefault(); if (pdf) { const file = pdf; setConfirmation({ text: `Import PDF (${Math.ceil(file.size / 1024)} KB). Review results and pending decisions before making further changes.`, apply: () => session.request('/import', file, true) }); } }}><label className="mini-upload">Planner PDF<input type="file" accept="application/pdf,.pdf" required disabled={busy} onChange={event => setPdf(event.target.files?.[0] || null)} /></label><button type="submit" disabled={busy || !pdf}>Review PDF upload</button></form>
+      <DropboxEnrollment session={session} revision={revision} />
     </section>
     {confirmation && <Confirm confirmation={confirmation} busy={busy} onClose={() => setConfirmation(null)} onConfirm={() => { const value = confirmation; void run(async () => { try { return await value.apply(); } finally { setConfirmation(null); } }); }} />}
   </main>;
+}
+type DropboxLink = { status: 'disconnected' | 'awaiting_code' | 'queued' | 'connected' | 'not_found' | 'failed' | 'expired'; id?: string; authorization_url?: string; expires_at?: number };
+function DropboxEnrollment({ session, revision }: { session: MiniSession; revision: number }) {
+  const [link, setLink] = useState<DropboxLink | null>(null);
+  const [appKey, setAppKey] = useState('');
+  const [path, setPath] = useState('');
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const pending = link?.status === 'awaiting_code' || link?.status === 'queued';
+  useEffect(() => {
+    let active = true;
+    const refresh = () => { void session.request<DropboxLink>('/dropbox-link').then(value => {
+      if (active) { setLink(value); if (value.status !== 'awaiting_code') setCode(''); }
+    }).catch(() => { if (active) setError('Dropbox status unavailable. Refresh to try again.'); }); };
+    refresh();
+    const timer = pending ? setInterval(refresh, 3000) : undefined;
+    return () => { active = false; clearInterval(timer); };
+  }, [session, revision, pending]);
+  const submit = async (endpoint: string, body: Record<string, string>) => {
+    if (busy) return;
+    setBusy(true); setError('');
+    try { setLink(await session.request<DropboxLink>(endpoint, body)); }
+    catch { setError('Dropbox operation unavailable. Refresh and review your input; an existing request must expire before restarting.'); }
+    finally { setBusy(false); }
+  };
+  const labels = { disconnected: 'Not connected.', awaiting_code: 'Authorize in Dropbox, then enter its one-time code here within 10 minutes.', queued: 'Code submitted. Waiting for the private worker.', connected: 'Connected. The worker will sync only the selected PDF.', not_found: 'The exact PDF path was not found. Check it and reconnect.', failed: 'Connection failed. Check the App key, access and code, then reconnect.', expired: 'Connection expired. Start again.' };
+  const authorizationUrl = (() => {
+    if (!link?.authorization_url) return null;
+    try { const url = new URL(link.authorization_url); return url.origin === 'https://www.dropbox.com' && url.pathname === '/oauth2/authorize' ? url.href : null; }
+    catch { return null; }
+  })();
+  return <section aria-labelledby="dropbox-heading"><h2 id="dropbox-heading">Dropbox</h2>
+    <p>Connect one exact Dropbox PDF path. Dropbox shows a one-time authorization code: enter it only in this private Mini App, never in chat. No password or App secret is needed.</p>
+    <p role="status">{link ? labels[link.status] : 'Loading Dropbox status…'}</p>
+    {error && <p role="alert">{error}</p>}
+    <form autoComplete="off" onSubmit={event => { event.preventDefault(); void submit('/dropbox-link/start', { app_key: appKey, path }); }}>
+      <label>App key<input required maxLength={128} pattern="[A-Za-z0-9]+" autoComplete="off" value={appKey} disabled={!link || pending || busy} onChange={event => setAppKey(event.target.value)} /></label>
+      <label>Exact Dropbox path<input required maxLength={1024} placeholder="/folder/planner.pdf" autoComplete="off" value={path} disabled={!link || pending || busy} onChange={event => setPath(event.target.value)} /></label>
+      <button disabled={!link || pending || busy} type="submit">Connect Dropbox</button>
+    </form>
+    {link?.status === 'awaiting_code' && <>
+      {authorizationUrl && <p><a href={authorizationUrl} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={event => {
+        const app = window.Telegram?.WebApp as { openLink?: (url: string) => void } | undefined;
+        if (app?.openLink) { event.preventDefault(); app.openLink(authorizationUrl); }
+      }}>Authorize with Dropbox</a></p>}
+      <form autoComplete="off" onSubmit={event => { event.preventDefault(); const value = code; setCode(''); void submit('/dropbox-link/code', { id: link.id!, code: value }); }}>
+        <label>One-time authorization code<input type="password" autoComplete="off" required maxLength={2048} value={code} disabled={busy} onChange={event => setCode(event.target.value)} /></label>
+        <button type="submit" disabled={busy || !code}>Submit code privately</button>
+      </form>
+    </>}
+  </section>;
 }
 function PageControls({ page, setPage, empty, disabled, label }: { page: number; setPage: (page: number) => void; empty: boolean; disabled: boolean; label: string }) {
   return <nav aria-label={`${label} pages`}><button disabled={disabled || page === 0} onClick={() => setPage(page - 1)}>Previous page</button><span>Page {page + 1}</span><button disabled={disabled || empty} onClick={() => setPage(page + 1)}>Next page</button></nav>;

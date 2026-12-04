@@ -17,6 +17,7 @@ function install(options: { authStatus?: number; expires?: number; privateStatus
     if (url.includes('/pending?')) return response({ items: options.pending || [] });
     if (url.includes('/requests?')) return response({ items: [{ id: 8, name: 'Synthetic guest', telegram_username: '@sample_guest', comment: 'Synthetic note', start: entry.timing.event.start, end: entry.timing.event.end, version: 3, status: options.requestStatus || 'pending', conflict: false }] });
     if (url.endsWith('/sync-status')) return response({ status: 'Synthetic sync idle' });
+    if (url.endsWith('/dropbox-link')) return response({ status: 'disconnected' });
     if (url.endsWith('/actions/preview')) return response({ revision: 12, text: 'Cancel synthetic appointment?', requires_confirmation: true });
     return response({ text: 'Synthetic change applied', change_id: 1 });
   }));
