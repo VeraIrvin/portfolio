@@ -38,7 +38,23 @@ POLL_SECONDS = 60
 MAX_RATE_RETRY_SECONDS = 15 * 60
 DRIVE_PACING = ("--tpslimit", "2", "--tpslimit-burst", "1")
 GOOGLE_ERROR = re.compile(rb"googleapi: Error ([1-5][0-9]{2}):", re.I)
-RATE_REASON = re.compile(rb"\b(?:rateLimitExceeded|userRateLimitExceeded)\b", re.I)
+RATE_REASON = re.compile(
+    rb"\b(?:(?:user)?rate_?limit_?exceeded|quota_?exceeded|downloadQuotaExceeded"
+    rb"|dailyLimitExceeded|resource_exhausted)\b|(?:rate limit|quota)[^.:\r\n]{0,80}exceeded",
+    re.I,
+)
+FORBIDDEN_REASONS = (
+    (re.compile(rb"\b(?:insufficientPermissions|access_token_scope_insufficient)\b|insufficient authentication scopes",
+                re.I), "drive_scope"),
+    (re.compile(rb"\b(?:appNotAuthorizedToFile|insufficientFilePermissions|cannotDownloadFile)\b", re.I),
+     "drive_file_permission"),
+    (re.compile(rb"\b(?:domainPolicy|org_restriction_violation|vpc_service_controls|ip_referer_blocked)\b",
+                re.I), "drive_policy"),
+    (re.compile(rb"\b(?:accessNotConfigured|service_disabled|consumer_invalid|api_key_service_blocked)\b", re.I),
+     "drive_api_disabled"),
+)
+DRIVE_BACKOFF = frozenset({"rate_limited", "drive_unavailable", "drive_access",
+                           "drive_scope", "drive_file_permission", "drive_policy", "drive_api_disabled"})
 RECOGNITION_VERSION = 5
 MAX_OCR_REUSE_BYTES = 512 * 1024
 OCR_ENV = (
@@ -113,8 +129,13 @@ def _transport_failure(diagnostic) -> str:
             status = match[1]
             if status == b"429" or (status == b"403" and RATE_REASON.search(raw, match.end())):
                 return "rate_limited"
-            if status in (b"401", b"403", b"404"):
-                code = {b"401": "drive_auth", b"403": "drive_access", b"404": "drive_not_found"}[status]
+            if status == b"403":
+                classified = next((name for pattern, name in FORBIDDEN_REASONS if pattern.search(raw, match.end())), None)
+                if classified:
+                    return classified
+                code = "drive_access"
+            elif status in (b"401", b"404"):
+                code = "drive_auth" if status == b"401" else "drive_not_found"
             elif status.startswith(b"5"):
                 code = "drive_unavailable"
         elif code == "transport":
@@ -453,7 +474,7 @@ class SyncWorker:
             with owner_lock(self.config.database):
                 data = self._read()
                 if local is None and data.get("retry_at") and datetime.now(UTC) < _mtime(data["retry_at"]):
-                    return "deferred: rate_limited"
+                    return "deferred: " + data["failure_code"]
                 try:
                     self._prune(data)
                     ocr_signature = runtime_signature()
@@ -511,8 +532,10 @@ class SyncWorker:
                     now = datetime.now(UTC)
                     fresh = not data.get("failure_since")
                     limited = code == "rate_limited"
-                    if limited:
-                        delay = min(MAX_RATE_RETRY_SECONDS, 2 * data.get("rate_limit_delay", POLL_SECONDS))
+                    if code in DRIVE_BACKOFF:
+                        previous_delay = (data.get("rate_limit_delay", POLL_SECONDS)
+                                          if data.get("failure_code") == code else POLL_SECONDS)
+                        delay = min(MAX_RATE_RETRY_SECONDS, 2 * previous_delay)
                         data.update(rate_limit_delay=delay, retry_at=(now + timedelta(seconds=delay)).isoformat())
                     else:
                         data.pop("rate_limit_delay", None)
@@ -692,19 +715,23 @@ def sync_status(database: Path) -> str:
         success = data.get("last_success") or "ещё не было"
         outage = data.get("failure_since")
         failure = data.get("failure_code")
-        if failure == "rate_limited" and data.get("retry_at"):
-            detail = "; Google Drive ограничил запросы, следующая попытка не раньше " + data["retry_at"]
-        else:
-            detail = {
-                "drive_auth": "; Google не принял авторизацию",
-                "drive_access": "; Google отклонил запрос",
-                "drive_not_found": "; файл не найден или недоступен",
-                "drive_timeout": "; Google Drive не ответил вовремя",
-                "drive_dns": "; не удалось найти сервер Google",
-                "drive_unavailable": "; Google Drive временно недоступен",
-                "rclone_cli": "; rclone не принял параметры запуска",
-                "rclone_runtime": "; не удалось запустить rclone",
-            }.get(failure, "")
+        detail = {
+            "rate_limited": "; Google Drive ограничил запросы",
+            "drive_auth": "; Google не принял авторизацию",
+            "drive_access": "; Google отклонил запрос",
+            "drive_scope": "; приложению не хватает прав доступа к Google Drive",
+            "drive_file_permission": "; Google ограничил приложению доступ к файлу",
+            "drive_policy": "; запрос запрещён политикой Google",
+            "drive_api_disabled": "; API Google Drive недоступен для текущего подключения",
+            "drive_not_found": "; файл не найден или недоступен",
+            "drive_timeout": "; Google Drive не ответил вовремя",
+            "drive_dns": "; не удалось найти сервер Google",
+            "drive_unavailable": "; Google Drive временно недоступен",
+            "rclone_cli": "; rclone не принял параметры запуска",
+            "rclone_runtime": "; не удалось запустить rclone",
+        }.get(failure, "")
+        if data.get("retry_at"):
+            detail += "; следующая попытка не раньше " + data["retry_at"]
         return "Планер: последняя успешная синхронизация — " + success + (
             "; недоступен с " + outage + detail if outage else "; сбоев не зарегистрировано")
     except (OSError, SQLAlchemyError):

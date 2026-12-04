@@ -415,7 +415,13 @@ def test_rclone_uses_exact_single_object_and_suppresses_stderr(worker, tmp_path,
     ("googleapi: Error 403: Synthetic quota message, rateLimitExceeded", "rate_limited"),
     ("googleapi: Error 403: Synthetic quota message, userRateLimitExceeded", "rate_limited"),
     ("googleapi: Error 429: Synthetic text", "rate_limited"),
-    ("googleapi: Error 403: Synthetic denial, insufficientPermissions", "drive_access"),
+    ("googleapi: Error 403: Synthetic denial, insufficientPermissions", "drive_scope"),
+    ("googleapi: Error 403: Synthetic permission, appNotAuthorizedToFile", "drive_file_permission"),
+    ("googleapi: Error 403: Synthetic policy, domainPolicy", "drive_policy"),
+    ("googleapi: Error 403: Synthetic API, SERVICE_DISABLED", "drive_api_disabled"),
+    ("googleapi: Error 403: Synthetic quota, RESOURCE_EXHAUSTED", "rate_limited"),
+    ("googleapi: Error 403: Synthetic quota, dailyLimitExceeded", "rate_limited"),
+    ("googleapi: Error 403: Synthetic quota has been exceeded.", "rate_limited"),
     ("googleapi: Error 403: Synthetic quota\nReason: rateLimitExceeded, Message: Synthetic", "rate_limited"),
     ("token refresh failed: invalid_grant", "drive_auth"),
     ("googleapi: Error 503: Synthetic upstream unavailable", "drive_unavailable"),
@@ -468,7 +474,11 @@ def test_drive_root_alias_avoids_api_lookup_without_overriding_scoped_remotes(
     assert options == [("--drive-root-folder-id", "root") if uses_alias else ()]
 
 
-def test_rate_limit_respects_persisted_retry_and_recovers_without_redownload(worker, monkeypatch):
+@pytest.mark.parametrize(("code", "reason"), [
+    ("rate_limited", "Google Drive ограничил запросы"),
+    ("drive_access", "Google отклонил запрос"),
+])
+def test_drive_backoff_respects_persisted_retry_and_recovers_without_redownload(worker, monkeypatch, code, reason):
     clock = datetime(2030, 1, 1, tzinfo=UTC)
 
     class FrozenDateTime(datetime):
@@ -484,18 +494,18 @@ def test_rate_limit_respects_persisted_retry_and_recovers_without_redownload(wor
     def throttled():
         nonlocal calls
         calls += 1
-        raise SyncFailure("rate_limited")
+        raise SyncFailure(code)
 
     monkeypatch.setattr(worker.transport, "stat", throttled)
     for count, delay in enumerate((120, 240, 480, 900, 900), start=1):
-        assert worker.run_once(today=TODAY) == "unavailable: rate_limited"
+        assert worker.run_once(today=TODAY) == f"unavailable: {code}"
         clock += timedelta(seconds=delay - 1)
         with closing(SyncWorker(worker.config, transport=worker.transport)) as restarted:
-            assert restarted.run_once(today=TODAY) == "deferred: rate_limited"
+            assert restarted.run_once(today=TODAY) == f"deferred: {code}"
         assert calls == count
         assert worker.config.destination.read_bytes() == PDF_A
         clock += timedelta(seconds=1)
-    assert "Google Drive ограничил запросы" in sync_status(worker.config.database)
+    assert reason in sync_status(worker.config.database)
     with worker.engine.connect() as connection:
         assert connection.scalar(select(func.count()).select_from(notices).where(
             notices.c.key.like("sync-failure:%"))) == 1
