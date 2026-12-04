@@ -17,6 +17,12 @@ Development, CI and production are separate environments. The private specificat
 - Full activation verifies a private SQLite snapshot and rehearses migration there. A schema change requires a separately approved rollout. The timer only recreates Schedule web and bot and restarts its worker; it verifies HTTPS routes, Mini App, and the bot via the existing Telegram transport. It rolls back to the previous image and worker on a failed cutover without restoring over live SQLite.
 - Automatic snapshots have separate 14-day retention. Investigate a failed activation before resubmitting; an interrupted cutover marker deliberately blocks later releases until reconciled.
 
+### Permanent Schedule operator access
+
+- Install `infra/install-schedule-operations.sh` and `infra/schedule-operations.py` with the operator public key in a separately verified bundle. Use a dedicated key and verify the VPS host key. Do not copy the private key to the VPS.
+- The `schedule-ops` account accepts only `status`, `restart-drive`, `reprocess`, and `deploy-queued`. `status` reports the release, worker, and redacted Drive status; it never includes event text or credentials. `deploy-queued` starts the existing signature verifier, not a shell or a Docker command. Rollback of a failed deployment remains automatic.
+- Verify `status` over SSH and check that arbitrary commands are refused before retiring temporary administrator access. The restricted operator does not have a general shell, access to other services, or a way to install new privileged scripts.
+
 ## Current public edge
 
 The VPS uses its existing Traefik file provider. An independent dynamic route file serves the portfolio at `/` and sends only `/schedule` and `/schedule/*` to Schedule on the same origin. The production project uses an additional administrator-owned Compose overlay to attach the two non-root services to the edge network with dedicated aliases. Keep that overlay on every Compose invocation; **the generic `deploy.sh` does not yet include it**, so do not use that wrapper to recreate this production web container. The Caddy template remains a reference for other environments.
