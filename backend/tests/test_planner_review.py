@@ -1,0 +1,244 @@
+"""Synthetic review facts; no document text, real schedules, or Telegram calls."""
+import json
+from datetime import datetime, time
+
+import pytest
+from sqlalchemy import insert, select, update
+
+from app.calendar_admin import InitialCalendar, initialize
+from app.calendar_domain import MOSCOW
+from app.calendar_store import events, routines
+from app.db import Category, create_db_engine
+from app.migration import upgrade_database
+from app.owner_service import aliases
+from app.owner_types import OwnerError
+from app.planner_reconcile import (
+    _catalog,
+    _defaults,
+    _queue,
+    objects,
+    pending,
+    reconcile,
+    resolve_pending,
+)
+from app.planner_review import PlannerReviews
+
+NOW = datetime(2098, 6, 10, 8, tzinfo=MOSCOW)
+
+
+@pytest.fixture
+def review(tmp_path):
+    database = tmp_path / 'synthetic.sqlite3'
+    upgrade_database(database)
+    engine = create_db_engine(database)
+    with engine.connect() as connection:
+        initialize(connection, InitialCalendar.model_validate({
+            'categories': [
+                {'key': 'sample', 'name': 'Synthetic', 'color': '#ABCDEF',
+                 'duration': 60, 'before': 10, 'after': 15},
+                {'key': 'other', 'name': 'Other', 'color': '#ABCDEF',
+                 'duration': 60, 'before': 0, 'after': 0},
+            ], 'routines': [],
+        }))
+    yield PlannerReviews(database), engine
+    engine.dispose()
+
+
+def queue(engine, *, kind='review', day='2098-06-11', reason='unknown_or_ambiguous_category', **facts):
+    proposal = dict(date=day, reason=reason, evidence='synthetic-evidence', **facts)
+    with engine.begin() as connection:
+        _queue(connection, 'synthetic', kind, proposal)
+        return connection.execute(select(pending).order_by(pending.c.id.desc())).first()
+
+
+def ready(engine, day='2098-06-11'):
+    with engine.connect() as connection:
+        categories, catalog = _catalog(connection)
+        category = categories['sample']
+        defaults = _defaults(next(item for item in catalog if item['key'] == category.slug))
+    return queue(engine, kind='import_add', day=day, reason='manual_import',
+                 category_key='sample', category_id=category.id, title=category.name,
+                 start=day + 'T09:00:00+03:00', end=day + 'T10:00:00+03:00',
+                 before=10, after=15, defaults=defaults)
+
+
+def test_navigation_sections_and_upcoming_priority(review):
+    service, engine = review
+    diagnostic = queue(engine, day='2098-06', reason='unknown_layout')
+    unclear = queue(engine)
+    later = ready(engine, '2098-06-13')
+    earlier = ready(engine)
+    past = ready(engine, '2098-06-09')
+    assert service.browse('ready', now=NOW).id == earlier.id
+    assert service.browse('ready', earlier.id, now=NOW).id == later.id
+    assert service.browse('ready', earlier.id, -1, now=NOW).id == later.id
+    assert service.browse('clarify', now=NOW).id == unclear.id
+    assert service.browse('import', now=NOW).id == diagnostic.id
+    assert service.card(past.id).id == past.id
+    assert service.notification(diagnostic.id, past.id, now=NOW).id == earlier.id
+    assert service.notification(diagnostic.id, unclear.id, now=NOW) is None
+
+
+def test_date_only_cards_use_moscow_day(review):
+    service, engine = review
+    row = queue(engine, day='2098-06-11')
+    assert service.browse('clarify', now=datetime.fromisoformat('2098-06-10T22:00:00+00:00')).id == row.id
+    assert service.browse('clarify', now=datetime.fromisoformat('2098-06-11T22:00:00+00:00')) is None
+
+
+def test_correction_preview_never_publishes_and_confirmation_is_standalone(review):
+    service, engine = review
+    row = queue(engine)
+    text = 'sample | 09:00 | 10:00 | 5 | 7'
+    proposal = service.prepare_correction(row.id, row.key, text)
+    assert (proposal.title, proposal.before, proposal.after) == ('Synthetic', 5, 7)
+    with engine.connect() as connection:
+        assert connection.execute(select(events)).first() is None
+        assert connection.execute(select(pending.c.state)).scalar_one() == 'pending'
+    with pytest.raises(OwnerError):
+        service.decide(row.id, row.key, 'approve')
+    service.apply_correction(row.id, row.key, text, proposal.token)
+    with engine.connect() as connection:
+        event = connection.execute(select(events)).one()
+        assert event.event_start == datetime(2098, 6, 11, 6)
+        assert event.busy_start == datetime(2098, 6, 11, 5, 55)
+        assert event.busy_end == datetime(2098, 6, 11, 7, 7)
+        assert connection.execute(select(pending.c.state)).scalar_one() == 'approved'
+    with engine.begin() as connection:
+        reconcile(connection, {"cells": [{"date": "2098-06-11"}]}, row.source, "new-snapshot")
+        assert connection.scalar(select(pending.c.id).where(pending.c.kind == "delete")) is None
+        assert not connection.scalar(select(events.c.cancelled))
+    with pytest.raises(OwnerError):
+        service.apply_correction(row.id, row.key, text, proposal.token)
+
+
+@pytest.mark.parametrize('text', [
+    'arbitrary | 09:00 | 10:00', 'sample | 9:00 | 10:00',
+    'sample | 09:60 | 10:00', 'sample | 23:00 | 01:00',
+    'sample | 09:00 | 09:00', 'sample | 2098-06-12 09:00 | 10:00',
+    'sample | 09:00 | 10:00 | -1 | 0', 'sample | 09:00 | 10:00 | 1',
+])
+def test_invalid_corrections_never_publish(review, text):
+    service, engine = review
+    row = queue(engine)
+    with pytest.raises(OwnerError):
+        service.prepare_correction(row.id, row.key, text)
+    with engine.connect() as connection:
+        assert connection.execute(select(events)).first() is None
+
+
+@pytest.mark.parametrize('reason', [
+    'unknown_layout', 'duplicate_month', 'unsafe_text', 'unsupported_instruction',
+    'travel_or_vacation', 'regular_requires_edit', 'conflicting_evidence', 'unsupported_timing',
+])
+def test_non_creation_operations_cannot_be_edited(review, reason):
+    service, engine = review
+    row = queue(engine, reason=reason)
+    card = service.card(row.id)
+    assert not card.can_edit and card.action is None
+    with pytest.raises(OwnerError):
+        service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00')
+
+
+def test_stale_row_category_and_changed_proposal_rejected(review):
+    service, engine = review
+    row = queue(engine)
+    text = 'sample | 09:00 | 10:00'
+    preview = service.prepare_correction(row.id, row.key, text)
+    with pytest.raises(OwnerError):
+        service.apply_correction(row.id, row.key, 'sample | 10:00 | 11:00', preview.token)
+    with engine.begin() as connection:
+        connection.execute(update(Category).where(Category.slug == 'sample').values(before=20))
+    with pytest.raises(OwnerError):
+        service.apply_correction(row.id, row.key, text, preview.token)
+    refreshed = service.prepare_correction(row.id, row.key, text)
+    with engine.begin() as connection:
+        connection.execute(update(pending).where(pending.c.id == row.id).values(key='changed-evidence'))
+    with pytest.raises(OwnerError):
+        service.apply_correction(row.id, row.key, text, refreshed.token)
+    with pytest.raises(OwnerError):
+        service.decide(row.id, row.key, 'dismiss')
+    with pytest.raises(OwnerError):
+        resolve_pending(service.database, row.id, 'dismiss', expected_key=row.key)
+    # Legacy owner command remains useful without a versioned callback key.
+    resolve_pending(service.database, row.id, 'dismiss')
+
+
+def test_missing_buffers_and_exact_unambiguous_aliases(review):
+    service, engine = review
+    row = queue(engine)
+    with engine.begin() as connection:
+        category = connection.execute(select(Category).where(Category.slug == 'sample')).one()
+        other = connection.execute(select(Category).where(Category.slug == 'other')).one()
+        connection.execute(update(Category).where(Category.id == category.id).values(before=None, after=None))
+        connection.execute(insert(aliases).values(category_id=category.id, alias='synthetic alias'))
+    with pytest.raises(OwnerError):
+        service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00')
+    assert service.prepare_correction(row.id, row.key, 'Synthetic Alias | 09:00 | 10:00 | 0 | 0').title == 'Synthetic'
+    with pytest.raises(OwnerError):
+        service.prepare_correction(row.id, row.key, 'synthetic alias extra | 09:00 | 10:00 | 0 | 0')
+    # A name/key collision between two categories is ambiguous even if one is an exact key.
+    with engine.begin() as connection:
+        connection.execute(update(Category).where(Category.id == other.id).values(name='sample'))
+    with pytest.raises(OwnerError):
+        service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00 | 0 | 0')
+
+
+def test_new_existing_event_prevents_confirmation(review):
+    service, engine = review
+    row = queue(engine)
+    text = 'sample | 09:00 | 10:00'
+    preview = service.prepare_correction(row.id, row.key, text)
+    other = queue(engine, day='2098-06-11', reason='missing_time')
+    second_text = 'sample | 11:00 | 12:00'
+    second = service.prepare_correction(other.id, other.key, second_text)
+    service.apply_correction(other.id, other.key, second_text, second.token)
+    with pytest.raises(OwnerError):
+        service.apply_correction(row.id, row.key, text, preview.token)
+    with engine.connect() as connection:
+        assert connection.execute(select(events)).one().event_start == datetime(2098, 6, 11, 8)
+
+
+def test_regular_guard_and_safe_display(review):
+    service, engine = review
+    row = queue(engine, title='untrusted document content', start='not-a-clock')
+    card = service.card(row.id)
+    assert card.title is None and card.start is None and card.end is None
+    assert 'untrusted' not in card.reason
+    known = ready(engine)
+    with engine.begin() as connection:
+        category = connection.execute(select(Category).where(Category.slug == 'sample')).one()
+        connection.execute(insert(routines).values(key='synthetic-weekly', category_id=category.id,
+            mode='regular', weekday_mask=1, start=time(9), end=time(10),
+            skip_vacation=False, trip_policy='keep'))
+    assert service.card(known.id).action is None
+    with pytest.raises(OwnerError):
+        service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00')
+
+
+def test_changed_row_evidence_without_key_change_invalidates_preview(review):
+    service, engine = review
+    row = queue(engine)
+    text = 'sample | 09:00 | 10:00'
+    preview = service.prepare_correction(row.id, row.key, text)
+    changed = json.loads(row.proposal)
+    changed['evidence'] = 'different-synthetic-evidence'
+    with engine.begin() as connection:
+        connection.execute(update(pending).where(pending.c.id == row.id).values(proposal=json.dumps(changed)))
+    with pytest.raises(OwnerError):
+        service.apply_correction(row.id, row.key, text, preview.token)
+    with engine.connect() as connection:
+        assert connection.execute(select(events)).first() is None
+
+
+def test_owner_tombstone_cannot_be_bypassed_by_correction(review):
+    service, engine = review
+    first = queue(engine)
+    text = 'sample | 09:00 | 10:00'
+    preview = service.prepare_correction(first.id, first.key, text)
+    service.apply_correction(first.id, first.key, text, preview.token)
+    with engine.begin() as connection:
+        connection.execute(update(objects).values(tombstone=True))
+    next_row = queue(engine, day='2098-06-12')
+    with pytest.raises(OwnerError):
+        service.prepare_correction(next_row.id, next_row.key, text)

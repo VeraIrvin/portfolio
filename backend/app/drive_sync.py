@@ -20,7 +20,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from alembic.util import CommandError
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -34,7 +34,7 @@ from app.planner_ocr import runtime_signature
 
 MAX_RESULT_BYTES = 8 * 1024 * 1024
 POLL_SECONDS = 60
-RECOGNITION_VERSION = 4
+RECOGNITION_VERSION = 5
 MAX_OCR_REUSE_BYTES = 512 * 1024
 OCR_ENV = (
     "SCHEDULE_PLANNER_OCR", "SCHEDULE_PLANNER_TESSERACT",
@@ -231,6 +231,12 @@ def _file_stamp(path: Path) -> list[int] | None:
     return [value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns]
 
 
+def _preview_path(database: Path, destination: Path) -> str | None:
+    data = Path(os.path.abspath(database)).parent
+    pdf = Path(os.path.abspath(destination))
+    return pdf.relative_to(data).as_posix() if pdf.is_relative_to(data) else None
+
+
 @contextmanager
 def owner_lock(database: Path):
     # Database-local identity makes manual and automatic workers mutually exclusive.
@@ -277,15 +283,32 @@ class SyncWorker:
         self, data: dict, notice: tuple[str, str] | None = None, *,
         payload: dict | None = None, reprocess: bool = False,
     ) -> None:
+        from app.planner_reconcile import pending as planner_pending
         from app.sync_notices import enqueue_notice
 
         with self.engine.begin() as connection:
             if payload is not None:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
+                # IDs allocated by this transaction are the notification batch, not the existing queue.
+                prior = connection.scalar(select(func.max(planner_pending.c.id))) or 0
                 if reprocess:
                     payload["reprocess"] = True
                 accepted = data["accepted"]
                 result = self._reconcile(connection, payload, accepted["sha256"], accepted["horizon"])
+                if result.get("new_pending"):
+                    start = func.json_extract(planner_pending.c.proposal, "$.start")
+                    end = func.json_extract(planner_pending.c.proposal, "$.end")
+                    first, last = connection.execute(select(
+                        func.min(planner_pending.c.id), func.max(planner_pending.c.id),
+                    ).where(
+                        planner_pending.c.id > prior, planner_pending.c.source == "planner",
+                        planner_pending.c.state == "pending",
+                        planner_pending.c.kind.in_(("add", "ocr_add", "delete")),
+                        start.is_not(None), end.is_not(None),
+                    )).one()
+                    if first is not None:
+                        enqueue_notice(connection, f"planner-review:{first}:{last}",
+                                       "Есть новые предложения Goodnotes на подтверждение.")
                 if notice or result["added"] or result["updated"] or result.get("new_pending", 0):
                     key = notice[0] if notice else "sync-horizon:" + ":".join((
                         accepted["sha256"], *accepted["horizon"], str(RECOGNITION_VERSION),
@@ -448,6 +471,7 @@ class SyncWorker:
                     and accepted.get("ocr_signature") == ocr_signature
                     and accepted["horizon"] == window and accepted.get("file_stamp") is not None
                     and _file_stamp(self.config.destination) == accepted["file_stamp"]):
+                accepted["pdf_path"] = _preview_path(self.config.database, self.config.destination)
                 data.update(last_success=datetime.now(UTC).isoformat(),
                             failure_since=None, failure_code=None, failures=0)
                 self._save(data)
@@ -535,6 +559,7 @@ class SyncWorker:
             data.update(accepted={"fingerprint": before, "sha256": sha, "horizon": window,
                                   "recognition_version": RECOGNITION_VERSION,
                                   "ocr_signature": ocr_signature,
+                                  "pdf_path": _preview_path(self.config.database, self.config.destination),
                                   "file_stamp": _file_stamp(self.config.destination)},
                         pending=None, last_success=datetime.now(UTC).isoformat(),
                         failure_since=None, failure_code=None, failures=0)

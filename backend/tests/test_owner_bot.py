@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock
 import pytest
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import AnswerCallbackQuery, SendMessage
+from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
 from aiogram.types import Update
 
 from app.calendar_domain import free_spans
 from app.meeting_requests import MeetingError
-from app.owner_bot import build_dispatcher
+from app.owner_bot import build_dispatcher, review_notification
 from app.owner_types import OwnerError, Preview, Receipt
 from app.run_owner_bot import sync_notice_loop
 from app.sync_notices import Notice
@@ -108,23 +108,20 @@ def buttons(session):
 
 def test_planner_decision_requires_private_confirmation_and_cannot_replay():
     async def scenario():
-        decisions = []
-        _, session, _, bot, dispatcher = harness(
-            pending_page=lambda page: f"Синтетическая очередь, страница {page + 1}",
-            pending_decision=lambda item, decision: decisions.append((item, decision)) or "Решение принято",
-        )
-        await feed(bot, dispatcher, message=message("/pending 2", sender=OWNER + 1))
+        reviews = Reviews()
+        reviews.item.action = "delete"
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        command = f"/pending {reviews.item.id} delete"
+        await feed(bot, dispatcher, message=message(command, sender=OWNER + 1))
         assert not sent(session)
-        await feed(bot, dispatcher, message=message("/pending 2"))
-        assert sent(session)[-1].text.endswith("страница 2")
-        await feed(bot, dispatcher, message=message("/pending 7 delete"))
-        token = buttons(session)[0]
-        assert not decisions
+        await feed(bot, dispatcher, message=message(command))
+        token = labeled(session, "Подтвердить")
+        assert not reviews.decisions
         await feed(bot, dispatcher, callback_query=callback(token, sender=OWNER + 1))
-        assert not decisions
+        assert not reviews.decisions
         await feed(bot, dispatcher, callback_query=callback(token))
         await feed(bot, dispatcher, callback_query=callback(token))
-        assert decisions == [(7, "delete")]
+        assert reviews.decisions == [(reviews.item.id, reviews.item.key, "delete")]
     asyncio.run(scenario())
 
 
@@ -158,9 +155,10 @@ def test_mini_launch_button_is_only_sent_to_private_owner_chat():
         await feed(bot, dispatcher, message=message("/mini"))
         await feed(bot, dispatcher, message=message("/start"))
         assert started == [True]
-        for reply in sent(session):
-            button, = reply.reply_markup.inline_keyboard[0]
-            assert button.web_app.url == url and button.callback_data is None
+        assert sent(session)[0].reply_markup.inline_keyboard[0][0].web_app.url == url
+        controls = [item for row in sent(session)[1].reply_markup.inline_keyboard for item in row]
+        assert any(item.web_app and item.web_app.url == url for item in controls)
+        assert any(item.callback_data == "menu:pending" for item in controls)
 
     asyncio.run(scenario())
 
@@ -549,4 +547,208 @@ def test_durable_notice_button_reads_fresh_request_only_for_owner(monkeypatch):
         assert "accepted" in sent(session)[-1].text
         assert sent(session)[-1].reply_markup is None
         assert all(call.chat_id == OWNER for call in sent(session))
+    asyncio.run(scenario())
+
+
+class Reviews:
+    def __init__(self):
+        self.item = SimpleNamespace(
+            id=31, key="synthetic-full-row-key-" + "x" * 100, section="ready",
+            date=NOW.date().isoformat(), title="Синтетическая категория",
+            start=NOW, end=NOW + timedelta(hours=1), before=0, after=15,
+            reason="Нужно решение владельца", action="approve", can_edit=True, can_preview=True,
+            time_source="native", duration_source="category",
+        )
+        self.decisions = []
+        self.corrections = []
+        self.browsed = []
+
+    def card(self, item):
+        return self.item if item == self.item.id else None
+
+    def browse(self, section, current=None, direction=1, *, now=None):
+        self.browsed.append((section, current, direction))
+        return self.item if section == self.item.section else None
+
+    def decide(self, item, key, decision):
+        if key != self.item.key:
+            raise OwnerError("Карточка изменилась.")
+        self.decisions.append((item, key, decision))
+        return "Решение принято"
+
+    def prepare_correction(self, item, key, text):
+        assert key == self.item.key
+        return SimpleNamespace(title="Каноническая категория", start=NOW,
+                               end=NOW + timedelta(minutes=45), before=5, after=10,
+                               token="synthetic-proposal-token")
+
+    def apply_correction(self, item, key, text, token):
+        if key != self.item.key:
+            raise OwnerError("Карточка изменилась.")
+        self.corrections.append((item, key, text, token))
+        return "Исправление принято"
+
+
+def labeled(session, label):
+    return next(item.callback_data for row in sent(session)[-1].reply_markup.inline_keyboard
+                for item in row if item.text == label)
+
+
+def test_persistent_menu_and_review_card_are_owner_only():
+    async def scenario():
+        reviews, crops = Reviews(), []
+        _, session, _, bot, dispatcher = harness(
+            planner_reviews=reviews, review_preview=lambda *args: crops.append(args) or b"synthetic-image")
+        for command in ("/menu", "/pending"):
+            await feed(bot, dispatcher, message=message(command, sender=OWNER + 1))
+        await feed(bot, dispatcher, callback_query=callback("menu:pending", kind="group"))
+        assert not session.calls and not reviews.browsed and not crops
+        await feed(bot, dispatcher, message=message("/menu"))
+        durable_menu = labeled(session, "Проверить расписание")
+        await feed(bot, dispatcher, callback_query=callback(durable_menu))
+        assert len(sent(session)) == 2
+        text = sent(session)[-1].text
+        assert text.count("Проверка №") == 1
+        assert "13:00" in text and "14:00" in text and "Москва" in text
+        assert "Длительность: 60 мин" in text and "Дорога до: 0 мин" in text
+        assert "Время прочитано из текста PDF." in text and "Почему ожидает" in text
+        assert "Длительность взята из настроек категории." in text
+        assert sent(session)[-1].protect_content is True
+        assert not crops
+        photo = labeled(session, "Фото фрагмента")
+        await feed(bot, dispatcher, callback_query=callback(photo, sender=OWNER + 1))
+        assert not crops
+        await feed(bot, dispatcher, callback_query=callback(photo))
+        images = [call for call in session.calls if isinstance(call, SendPhoto)]
+        assert len(images) == 1 and images[0].protect_content is True
+        assert images[0].photo.filename == "fragment.png"
+        assert crops == [(reviews.item.id, reviews.item.key)]
+        await feed(bot, dispatcher, callback_query=callback(durable_menu))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Отложить")))
+        assert "Оставлено на проверке" in sent(session)[-1].text
+        assert reviews.decisions == [] and reviews.corrections == []
+    asyncio.run(scenario())
+
+
+def test_review_confirmation_checks_full_key_owner_and_replay():
+    async def scenario():
+        reviews = Reviews()
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, message=message("/pending"))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Принять")))
+        confirm = labeled(session, "Подтвердить")
+        assert not reviews.decisions
+        await feed(bot, dispatcher, callback_query=callback(confirm, sender=OWNER + 1))
+        assert not reviews.decisions
+        reviews.item.key += "changed"
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert not reviews.decisions and "изменилась" in sent(session)[-1].text
+        await feed(bot, dispatcher, message=message("/pending"))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Принять")))
+        confirm = labeled(session, "Подтвердить")
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert reviews.decisions == [(reviews.item.id, reviews.item.key, "approve")]
+    asyncio.run(scenario())
+
+
+def test_review_correction_previews_canonical_facts_before_single_use_confirmation():
+    async def scenario():
+        reviews = Reviews()
+        service, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, message=message("/pending"))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Уточнить / Исправить")))
+        assert "одним приватным сообщением" in sent(session)[-1].text
+        proposal = "синтетический псевдоним | 13:00 | 13:45"
+        await feed(bot, dispatcher, message=message(proposal, sender=OWNER + 1))
+        await feed(bot, dispatcher, message=message(proposal))
+        preview = sent(session)[-1].text
+        assert "Каноническая категория" in preview and "Длительность: 45 мин" in preview
+        assert "до: 5 мин; после: 10 мин" in preview and "Ничего не изменено" in preview
+        assert service.calls == [] and reviews.corrections == []
+        confirm = labeled(session, "Подтвердить исправление")
+        await feed(bot, dispatcher, callback_query=callback(confirm, kind="group"))
+        assert not reviews.corrections
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert reviews.corrections == [(reviews.item.id, reviews.item.key, proposal, "synthetic-proposal-token")]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("escape", ["command", "expired"])
+def test_review_correction_cannot_apply_after_escape_or_expiry(monkeypatch, escape):
+    tick = [1.0]
+    monkeypatch.setattr("app.owner_bot.monotonic", lambda: tick[0])
+
+    async def scenario():
+        reviews = Reviews()
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, message=message("/pending"))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Уточнить / Исправить")))
+        await feed(bot, dispatcher, message=message("категория | 13:00 | 13:45"))
+        confirm = labeled(session, "Подтвердить исправление")
+        if escape == "command":
+            await feed(bot, dispatcher, message=message("/menu"))
+        else:
+            tick[0] += 301
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert reviews.corrections == []
+    asyncio.run(scenario())
+
+
+def test_review_durable_notification_survives_dispatcher_restart_and_never_mutates_directly():
+    async def scenario():
+        reviews, crops = Reviews(), []
+        text, keyboard = review_notification(reviews.item)
+        assert text.count("Проверка №") == 1 and "Только для владельца" in text
+        controls = [item.callback_data for row in keyboard.inline_keyboard for item in row]
+        assert all(len(value.encode()) <= 64 for value in controls)
+        _, session, _, bot, dispatcher = harness(
+            planner_reviews=reviews, review_preview=lambda *args: crops.append(args) or b"synthetic-image")
+        for control in controls:
+            await feed(bot, dispatcher, callback_query=callback(control, sender=OWNER + 1))
+        assert session.calls == [] and not crops
+        await feed(bot, dispatcher, callback_query=callback(controls[0]))
+        assert "Принять" in [item.text for row in sent(session)[-1].reply_markup.inline_keyboard for item in row]
+        assert not reviews.decisions and not crops
+        await feed(bot, dispatcher, callback_query=callback(controls[-1]))
+        assert reviews.browsed[-1] == ("ready", reviews.item.id, 1)
+        reviews.item.key += "changed"
+        await feed(bot, dispatcher, callback_query=callback(controls[1]))
+        assert not crops and "изменилась" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_review_unknown_values_and_sections_do_not_offer_invalid_actions():
+    async def scenario():
+        reviews = Reviews()
+        reviews.item.section = "clarify"
+        reviews.item.action = None
+        reviews.item.end = reviews.item.before = reviews.item.after = None
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, message=message("/pending"))
+        assert "нет записей" in sent(session)[-1].text
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Нужно уточнить")))
+        assert "Длительность: неизвестна" in sent(session)[-1].text
+        assert "Дорога до: неизвестно; после: неизвестно" in sent(session)[-1].text
+        labels = [item.text for row in sent(session)[-1].reply_markup.inline_keyboard for item in row]
+        assert "Принять" not in labels and "Отменить событие" not in labels
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Следующая")))
+        assert reviews.browsed[-1] == ("clarify", reviews.item.id, 1)
+    asyncio.run(scenario())
+
+
+def test_native_add_command_and_persistent_menu_help_need_no_calendar_preload():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/add"))
+        assert '/add "Название"' in sent(session)[-1].text
+        assert service.calls == []
+        await feed(bot, dispatcher, message=message("/menu"))
+        more = labeled(session, "Синхронизация и помощь")
+        await feed(bot, dispatcher, callback_query=callback(more))
+        assert labeled(session, "Состояние синхронизации") == "menu:sync"
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Главное меню")))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Сегодня")))
+        assert "В этом диапазоне событий нет" in sent(session)[-1].text
     asyncio.run(scenario())

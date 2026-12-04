@@ -24,6 +24,7 @@ class Candidate(BaseModel):
     start: datetime | None = None
     end: datetime | None = None
     duration_minutes: int | None = None
+    duration_source: Literal["pdf", "category"] | None = None
     buffer_before_minutes: int = 0
     buffer_after_minutes: int = 0
     blocking: bool = False
@@ -304,6 +305,7 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
             continue
         results.append(Candidate(status="pending" if review_only else "recognized", category_key=_get(category, "key"),
                                  start=start, end=end, duration_minutes=duration,
+                                 duration_source="pdf" if match["end"] else "category",
                                  buffer_before_minutes=before, buffer_after_minutes=after,
                                  blocking=_get(category, "blocking", True),
                                  reason="native_review_complete" if review_only else "catalog_match",

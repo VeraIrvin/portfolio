@@ -14,7 +14,7 @@ from test_planner_parser import _month
 
 from app.calendar_store import events
 from app.db import Category
-from app.drive_store import snapshots
+from app.drive_store import snapshots, state
 from app.drive_sync import (
     RECOGNITION_VERSION,
     Rclone,
@@ -200,6 +200,47 @@ def test_stable_drive_version_is_the_only_one_reconciled(worker):
         assert [(start.date(), start.hour) for start in rows] == [(date(2027, 1, 1), 8)]
         assert connection.scalar(select(func.count()).select_from(notices).where(
             notices.c.key.like("sync-accepted:%"))) == 1
+
+
+def test_new_ready_proposals_emit_one_notice_but_incomplete_and_repeated_drafts_do_not(worker):
+    with worker.engine.begin() as connection:
+        connection.execute(insert(Category.__table__).values(
+            slug="synthetic", name="Synthetic", public_color="#123456", blocking=True,
+            duration=30, before=0, after=0,
+        ))
+
+    def parse(path, **window):
+        labels = ((1, "09:00 Synthetic"), (2, "Unclear"), (3, "11:00 Synthetic"))
+        cells = [
+            {"date": f"2027-01-{day:02d}", "bbox": [0, 0, 200, 200],
+             "spans": [{"text": text, "bbox": [10, 30, 140, 40], "visible": True}],
+             "graphics": [{"kind": "fill-image", "fingerprint": "synthetic-unknown"}]}
+            for day, text in labels
+        ]
+        return {"cells": cells, "months": [], "page_count": 1}
+
+    worker.parser = parse
+    assert worker.run_once(today=TODAY) == "accepted"
+    request_reprocess(worker.config.database)
+    assert worker.run_once(today=TODAY) == "reprocessed"
+    with worker.engine.connect() as connection:
+        rows = connection.execute(select(pending.c.id, pending.c.kind)).all()
+        ready = sorted(row.id for row in rows if row.kind == "ocr_add")
+        assert len(ready) == 2 and len(rows) == 3
+        key, = connection.scalars(select(notices.c.key).where(notices.c.key.like("planner-review:%")))
+        assert key == f"planner-review:{ready[0]}:{ready[1]}"
+        assert connection.execute(select(events)).first() is None
+
+
+def test_matching_verified_pdf_backfills_scoped_preview_path_without_parsing(worker):
+    assert worker.run_once(today=TODAY) == "accepted"
+    with worker.engine.begin() as connection:
+        data = json.loads(connection.scalar(select(state.c.data).where(state.c.id == 1)))
+        del data["accepted"]["pdf_path"]
+        connection.execute(update(state).where(state.c.id == 1).values(data=json.dumps(data)))
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert worker._read()["accepted"]["pdf_path"] == worker.config.destination.name
+    assert worker.parser.calls == worker.transport.downloads == 1
 
 
 def test_requested_reprocess_survives_failure_and_reuses_local_file(worker):

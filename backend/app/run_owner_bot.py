@@ -22,7 +22,13 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramUnauthorizedError,
 )
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MenuButtonCommands,
+)
 from aiogram.utils.token import TokenValidationError, validate_token
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -32,14 +38,25 @@ from app.config import Settings
 from app.drive_sync import request_reprocess, sync_status
 from app.meeting_requests import MeetingRequests
 from app.migration import upgrade_database
-from app.owner_bot import build_dispatcher
+from app.owner_bot import build_dispatcher, review_notification
 from app.owner_service import OwnerService
 from app.owner_types import OwnerError
-from app.planner_reconcile import list_pending, resolve_pending
+from app.planner_preview import review_preview
+from app.planner_review import PlannerReviews
 from app.sync_notices import SyncNotices
 from app.work_calendar import WorkCalendar, load_work_calendar
 
 logger = logging.getLogger(__name__)
+
+MENU_COMMANDS = (
+    ("menu", "Меню действий"),
+    ("today", "Расписание на сегодня"),
+    ("week", "Расписание на неделю"),
+    ("add", "Добавить событие"),
+    ("pending", "События на проверке"),
+    ("requests", "Заявки на встречу"),
+    ("mini", "Открыть личный календарь"),
+)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -97,9 +114,10 @@ def single_poller(database: Path) -> Iterator[None]:
 
 async def send_telegram(
     bot: Bot, user: int, text: str, *, reply_markup: InlineKeyboardMarkup | None = None,
+    protect_content: bool = False,
 ) -> None:
     try:
-        await bot.send_message(user, text, parse_mode=None, reply_markup=reply_markup)
+        await bot.send_message(user, text, parse_mode=None, reply_markup=reply_markup, protect_content=protect_content)
     except TelegramRetryAfter as exc:
         raise DeliveryFailure(retry_after=timedelta(seconds=exc.retry_after)) from None
     except (TelegramBadRequest, TelegramForbiddenError, TelegramUnauthorizedError):
@@ -126,17 +144,26 @@ async def summary_loop(
         await asyncio.sleep(15)
 
 
-async def sync_notice_loop(bot: Bot, queue: SyncNotices) -> None:
+async def sync_notice_loop(bot: Bot, queue: SyncNotices, reviews: PlannerReviews | None = None) -> None:
     while True:
         try:
             notice = await asyncio.to_thread(queue.claim, utc_now())
             if notice is not None:
                 try:
-                    match = re.fullmatch(r"meeting-request:([1-9][0-9]*)", notice.key)
-                    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-                        InlineKeyboardButton(text="Открыть заявку", callback_data=f"request-view:{match[1]}"),
-                    ]]) if match else None
-                    await send_telegram(bot, notice.owner, notice.message, reply_markup=keyboard)
+                    summary = notice.key.startswith(("sync-accepted:", "sync-horizon:"))
+                    batch = re.fullmatch(r"planner-review:([1-9][0-9]{0,18}):([1-9][0-9]{0,18})", notice.key)
+                    if batch:
+                        card = await asyncio.to_thread(reviews.notification, int(batch[1]), int(batch[2]),
+                                                       now=utc_now()) if reviews else None
+                        if card is not None:
+                            text, keyboard = review_notification(card)
+                            await send_telegram(bot, notice.owner, text, reply_markup=keyboard, protect_content=True)
+                    elif not summary:
+                        match = re.fullmatch(r"meeting-request:([1-9][0-9]*)", notice.key)
+                        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(text="Открыть заявку", callback_data=f"request-view:{match[1]}"),
+                        ]]) if match else None
+                        await send_telegram(bot, notice.owner, notice.message, reply_markup=keyboard)
                 except DeliveryFailure as exc:
                     await asyncio.to_thread(
                         queue.finish, notice, utc_now(), delivered=False,
@@ -149,10 +176,22 @@ async def sync_notice_loop(bot: Bot, queue: SyncNotices) -> None:
         await asyncio.sleep(15)
 
 
+async def register_menu(bot: Bot, owner: int) -> None:
+    try:
+        await bot.set_my_commands(
+            [BotCommand(command=command, description=description) for command, description in MENU_COMMANDS],
+            scope=BotCommandScopeChat(chat_id=owner),
+        )
+        await bot.set_chat_menu_button(chat_id=owner, menu_button=MenuButtonCommands())
+    except (TelegramAPIError, TimeoutError, OSError):
+        logger.warning("Owner command menu temporarily unavailable; /menu remains available")
+
+
 async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar) -> None:
     owner = OwnerService(settings.database, work_calendar)
     queue = SummaryQueue(settings.database, config.owner, config.catch_up)
     sync_queue = SyncNotices(settings.database, config.owner)
+    reviews = PlannerReviews(settings.database)
 
     def unverified_years(window: Span) -> tuple[int, ...]:
         first = window.start.astimezone(MOSCOW).year
@@ -166,16 +205,17 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
             unverified_years=unverified_years,
             sync_status=lambda: sync_status(settings.database),
             sync_reprocess=lambda: request_reprocess(settings.database),
-            pending_page=lambda page: list_pending(settings.database, page),
-            pending_decision=lambda item, decision: resolve_pending(settings.database, item, decision),
+            planner_reviews=reviews,
+            review_preview=lambda item, key: review_preview(settings.database, item, key),
             meeting_requests=MeetingRequests(
                 owner.engine, owner.work_calendar, min_minutes=settings.meeting_min_minutes,
             ),
             mini_url=f"{config.public_url.rstrip('/')}/mini/" if config.mini_enabled else None,
         )
         async with Bot(config.token, session=AiohttpSession(timeout=20)) as bot:
+            await register_menu(bot, config.owner)
             summaries = asyncio.create_task(summary_loop(bot, queue, owner, work_calendar))
-            notices = asyncio.create_task(sync_notice_loop(bot, sync_queue))
+            notices = asyncio.create_task(sync_notice_loop(bot, sync_queue, reviews))
             try:
                 await dispatcher.start_polling(
                     bot, allowed_updates=["message", "callback_query"],

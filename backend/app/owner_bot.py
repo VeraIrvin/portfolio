@@ -7,11 +7,13 @@ import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
+from hashlib import sha256
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from aiogram import BaseMiddleware, Dispatcher
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -30,6 +32,7 @@ from app.owner_types import AddEvent, OwnerError
 if TYPE_CHECKING:
     from app.meeting_requests import MeetingRequest, MeetingRequests
     from app.owner_service import OwnerService
+    from app.planner_review import PlannerReviews, ReviewCard
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +70,46 @@ class _PrivateOwner(BaseMiddleware):
             return await handler(event, data)
 
 
+def _review_key(key: str) -> str:
+    return sha256(key.encode()).hexdigest()[:16]
+
+
+def _review_details(card: ReviewCard) -> str:
+    sections = {"ready": "Готово к решению", "clarify": "Нужно уточнить", "import": "Проверка импорта"}
+    start = card.start.astimezone(MOSCOW) if card.start else None
+    end = card.end.astimezone(MOSCOW) if card.end else None
+    timing = f"{start:%d.%m.%Y %H:%M}" if start else f"{card.date} · начало неизвестно"
+    timing += f" — {end:%d.%m.%Y %H:%M}" if end else " — окончание неизвестно"
+    duration = f"{int((end - start).total_seconds() // 60)} мин" if start and end else "неизвестна"
+    before = f"{card.before} мин" if card.before is not None else "неизвестно"
+    after = f"{card.after} мин" if card.after is not None else "неизвестно"
+    time_origin = {"native": "Время прочитано из текста PDF.", "ocr": "Время распознано на изображении."}.get(card.time_source, "")
+    duration_origin = {"pdf": "Длительность следует из времени в PDF.",
+                       "category": "Длительность взята из настроек категории."}.get(card.duration_source, "")
+    provenance = " ".join(filter(None, (time_origin, duration_origin,
+                         "Дорога — из настроек категории." if card.before is not None or card.after is not None else "")))
+    return (
+        f"Проверка №{card.id} · {sections[card.section]}\n"
+        f"{card.title or 'Категория не определена'}\n{timing} (Москва)\n"
+        f"Длительность: {duration}\nДорога до: {before}; после: {after}\n"
+        + (provenance + "\n" if provenance else "") +
+        f"Почему ожидает: {card.reason}\n\nТолько для владельца. Фото — только по запросу."
+    )
+
+
+def review_notification(card: ReviewCard) -> tuple[str, InlineKeyboardMarkup]:
+    """Durable read-only entry points; mutations receive fresh single-use tokens."""
+    suffix = f"{card.id}:{_review_key(card.key)}"
+    controls = [InlineKeyboardButton(
+        text="Проверить и подтвердить" if card.action else "Открыть карточку",
+        callback_data=f"review:view:{suffix}",
+    )]
+    if card.can_preview:
+        controls.append(InlineKeyboardButton(text="Фото фрагмента", callback_data=f"review:photo:{suffix}"))
+    controls.append(InlineKeyboardButton(text="Следующая", callback_data=f"review:next:{suffix}"))
+    return _review_details(card), InlineKeyboardMarkup(inline_keyboard=[[item] for item in controls])
+
+
 def build_dispatcher(
     service: OwnerService,
     *,
@@ -77,10 +120,10 @@ def build_dispatcher(
     unverified_years: Callable[[Span], tuple[int, ...]] | None = None,
     sync_status: Callable[[], str] | None = None,
     sync_reprocess: Callable[[], str] | None = None,
-    pending_page: Callable[[int], str] | None = None,
-    pending_decision: Callable[[int, str], str] | None = None,
     meeting_requests: MeetingRequests | None = None,
     mini_url: str | None = None,
+    planner_reviews: PlannerReviews | None = None,
+    review_preview: Callable[[int, str], bytes | None] | None = None,
 ) -> Dispatcher:
     """Build an owner-only dispatcher with ephemeral, single-use 5-minute buttons.
 
@@ -91,6 +134,7 @@ def build_dispatcher(
     dispatcher = Dispatcher()
     dispatcher.update.outer_middleware(_PrivateOwner(owner_id))
     pending: dict[str, _Pending] = {}
+    editing: _Pending | None = None
 
     def button(label: str, kind: str, value: Any) -> InlineKeyboardButton:
         now = monotonic()
@@ -104,18 +148,74 @@ def build_dispatcher(
         pending[token] = _Pending(now + 300, kind, value)
         return InlineKeyboardButton(text=label, callback_data="owner:" + token)
 
-    async def send(message: Message, text: str, buttons: list[InlineKeyboardButton] | None = None):
+    async def send(message: Message, text: str, buttons: list[InlineKeyboardButton] | None = None,
+                   *, protect: bool = False):
         if buttons:
             group = secrets.token_urlsafe(16)
             for item in buttons:
-                if item.callback_data:
+                if item.callback_data and item.callback_data.startswith("owner:"):
                     token = item.callback_data[6:]
                     pending[token] = replace(pending[token], group=group)
         chunks = pages(text)
         for index, chunk in enumerate(chunks):
             keyboard = InlineKeyboardMarkup(inline_keyboard=[[b] for b in buttons]) if buttons and index == len(chunks) - 1 else None
             await message.answer(chunk, parse_mode=None, reply_markup=keyboard,
+                                 protect_content=protect,
                                  link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+    def menu_buttons() -> list[InlineKeyboardButton]:
+        controls = [
+            InlineKeyboardButton(text=label, callback_data="menu:" + command)
+            for label, command in (
+                ("Сегодня", "today"), ("Неделя", "week"), ("Добавить", "add"),
+                ("Проверить расписание", "pending"), ("Заявки", "requests"),
+                ("Синхронизация и помощь", "more"),
+            )
+        ]
+        controls.extend(mini_buttons() or [InlineKeyboardButton(text="Mini App", callback_data="menu:mini")])
+        return controls
+
+    async def show_review(message: Message, section: str = "ready", current: int | None = None, direction: int = 1):
+        if planner_reviews is None:
+            await send(message, "Проверка расписания временно недоступна.")
+            return
+        card = await asyncio.to_thread(planner_reviews.browse, section, current, direction, now=clock())
+        if card is None:
+            await send(message, "В этом разделе нет записей.", review_sections())
+        else:
+            await review_card(message, card)
+
+    def review_sections() -> list[InlineKeyboardButton]:
+        return [button(label, "review-browse", (section, None, 1)) for label, section in (
+            ("Готово к решению", "ready"), ("Нужно уточнить", "clarify"), ("Импорт", "import"),
+        )]
+
+    async def review_card(message: Message, card: ReviewCard):
+        controls = []
+        if card.action:
+            controls.append(button("Принять" if card.action == "approve" else "Отменить событие", "review-confirm", (card.id, card.key, card.action)))
+        if card.can_edit:
+            controls.append(button("Уточнить / Исправить", "review-edit", (card.id, card.key)))
+        if card.can_preview and review_preview is not None:
+            controls.append(button("Фото фрагмента", "review-photo", (card.id, card.key)))
+        controls.append(button("Отклонить", "review-confirm", (card.id, card.key, "dismiss")))
+        controls.extend([
+            button("Предыдущая", "review-browse", (card.section, card.id, -1)),
+            button("Следующая", "review-browse", (card.section, card.id, 1)),
+            button("Отложить", "review-defer", None),
+        ])
+        await send(message, _review_details(card), controls + review_sections(), protect=True)
+
+    async def photo(message: Message, item: int, key: str):
+        if review_preview is None:
+            await send(message, "Фото фрагмента недоступно.")
+            return
+        image = await asyncio.to_thread(review_preview, item, key)
+        if image is None:
+            await send(message, "Фото фрагмента недоступно. Откройте актуальную карточку.")
+            return
+        await message.answer_photo(BufferedInputFile(image, filename="fragment.png"), protect_content=True,
+                                   caption="Приватный фрагмент для проверки. Не пересылайте.")
 
     async def receipt(message: Message, value):
         await send(message, value.text, [button("Отменить изменение", "undo", value.change_id)])
@@ -195,7 +295,9 @@ def build_dispatcher(
         kind = values[0]
         if kind == "start":
             await asyncio.to_thread(started)
-            await send(message, "Подписка на сводки включена: 10:00 — сегодня, 22:00 — завтра (Москва). Напоминаний перед событиями нет.\n\n" + HELP, mini_buttons())
+            await send(message, "Подписка на сводки включена: 10:00 — сегодня, 22:00 — завтра (Москва). Напоминаний перед событиями нет.\n\nМеню владельца. /menu — открыть снова.", menu_buttons())
+        elif kind == "menu":
+            await send(message, "Меню владельца", menu_buttons())
         elif kind == "help":
             await send(message, HELP)
         elif kind == "link":
@@ -210,20 +312,23 @@ def build_dispatcher(
             await send(message, await asyncio.to_thread(sync_reprocess))
         elif kind == "sync" and len(values) > 1:
             raise OwnerError("Формат: /sync или /sync reprocess.")
-        elif kind == "pending" and pending_page is not None and pending_decision is not None:
-            if len(values) <= 2:
-                page = int(values[1]) if len(values) == 2 else 1
-                if page < 1:
-                    raise OwnerError("Номер страницы начинается с 1.")
-                await send(message, await asyncio.to_thread(pending_page, page - 1))
-            elif len(values) == 3 and values[2] in {"approve", "dismiss", "delete"} and int(values[1]) > 0:
-                label = {"approve": "принять", "dismiss": "отклонить", "delete": "отменить событие"}[values[2]]
-                await send(message, f"Подтвердите: {label}, запись №{values[1]}.", [
-                    button("Подтвердить", "planner", (int(values[1]), values[2])),
-                    button("Не применять", "dismiss", None),
-                ])
+        elif kind == "pending" and planner_reviews is not None:
+            if len(values) == 1:
+                await show_review(message)
+            elif len(values) in (2, 3) and re.fullmatch(r"[1-9][0-9]{0,17}", values[1]):
+                card = await asyncio.to_thread(planner_reviews.card, int(values[1]))
+                if card is None:
+                    raise OwnerError("Карточка уже обработана или не найдена.")
+                if len(values) == 2:
+                    await review_card(message, card)
+                elif values[2] == "dismiss" or values[2] == card.action:
+                    await send(message, _review_details(card) + "\n\nПодтвердите изменение.",
+                               [button("Подтвердить", "review-decide", (card.id, card.key, values[2])),
+                                button("Не применять", "dismiss", None)], protect=True)
+                else:
+                    raise OwnerError("Это действие недоступно для карточки.")
             else:
-                raise OwnerError("Формат: /pending [страница] или /pending ID approve|dismiss|delete.")
+                raise OwnerError("Откройте /pending и выберите действие в карточке.")
         elif kind in {"pending", "sync"}:
             await send(message, "Эта функция ещё не подключена на текущем этапе. /help — доступные команды.")
         elif kind in {"today", "week", "month"}:
@@ -303,6 +408,37 @@ def build_dispatcher(
             await action(message, value.action)
 
     async def text(message: Message, value: str):
+        nonlocal editing
+        value = value.strip()
+        if value.startswith("/"):
+            editing = None
+            for token in tuple(pending):
+                if pending[token].kind in {"review-edit", "review-correct"}:
+                    del pending[token]
+        elif editing is not None:
+            draft, editing = editing, None
+            if draft.expires <= monotonic() or planner_reviews is None:
+                await send(message, "Уточнение устарело. Откройте /pending заново.")
+                return
+            item, key = draft.value
+            proposal = await asyncio.to_thread(planner_reviews.prepare_correction, item, key, value)
+            await send(message,
+                       f"Проверьте исправление:\n{proposal.title}\n"
+                       f"{stamp(proposal.start)} — {stamp(proposal.end)} (Москва)\n"
+                       f"Длительность: {int((proposal.end - proposal.start).total_seconds() // 60)} мин\n"
+                       f"Дорога до: {proposal.before} мин; после: {proposal.after} мин\n"
+                       "Ничего не изменено. Подтвердите в течение 5 минут.",
+                       [button("Подтвердить исправление", "review-correct", (item, key, value, proposal.token)),
+                        button("Не применять", "dismiss", None)], protect=True)
+            return
+        command = value.split(maxsplit=1)[0].split("@")[0] if value else ""
+        if command == "/menu":
+            await query(message, ("menu",))
+            return
+        if command == "/add" and len(value.split()) == 1:
+            await send(message, 'Добавление: /add "Название" YYYY-MM-DD HH:MM HH:MM CATEGORY\n'
+                       '/rules — доступные категории. /menu — вернуться без изменения.')
+            return
         # Commands need no private calendar preload; natural text resolves references
         # over a bounded current-month + two-month range, or today's occurrences.
         categories = await asyncio.to_thread(service.catalog) if value.startswith(("/add", "/edit", "/rules ")) or not value.startswith("/") else ()
@@ -335,12 +471,48 @@ def build_dispatcher(
 
     @dispatcher.callback_query()
     async def handle_callback(callback: CallbackQuery):
+        nonlocal editing
         # Authentication is already done at the Update middleware, never by payload.
         await callback.answer()
         message = callback.message
         if not isinstance(message, Message):
             return
         payload = callback.data or ""
+        if payload.startswith("menu:"):
+            editing = None
+            for token in tuple(pending):
+                if pending[token].kind in {"review-edit", "review-correct"}:
+                    del pending[token]
+            command = payload[5:]
+            if command == "add":
+                await send(message, 'Добавление: /add "Название" YYYY-MM-DD HH:MM HH:MM CATEGORY\n/rules — доступные категории. /menu — вернуться.')
+            elif command == "more":
+                await send(message, "Синхронизация и помощь", [
+                    InlineKeyboardButton(text=label, callback_data="menu:" + value)
+                    for label, value in (("Состояние синхронизации", "sync"), ("Помощь", "help"), ("Главное меню", "menu"))
+                ])
+            elif command in {"today", "week", "pending", "requests", "mini", "sync", "help", "menu"}:
+                await handle_message(message.model_copy(update={"text": "/" + command}))
+            return
+        if match := re.fullmatch(r"review:(view|photo|next):([1-9][0-9]*):([0-9a-f]{16})", payload):
+            if planner_reviews is None:
+                await send(message, "Проверка расписания временно недоступна.")
+                return
+            try:
+                card = await asyncio.to_thread(planner_reviews.card, int(match[2]))
+                if card is None or _review_key(card.key) != match[3]:
+                    await send(message, "Карточка изменилась. Откройте /pending заново.")
+                elif match[1] == "photo" and card.can_preview:
+                    await photo(message, card.id, card.key)
+                elif match[1] == "next":
+                    await show_review(message, "ready", card.id if card.section == "ready" else None)
+                else:
+                    await review_card(message, card)
+            except (OwnerError, ValueError):
+                await send(message, "Карточка недоступна. Откройте /pending заново.")
+            except SQLAlchemyError:
+                await send(message, "Календарь временно недоступен.")
+            return
         # Durable notifications contain only an ID. Reading is authenticated above,
         # and always issues fresh version-bound action buttons from current state.
         if match := re.fullmatch(r"request-view:([1-9][0-9]*)", payload):
@@ -361,7 +533,34 @@ def build_dispatcher(
             if pending[token].group == value.group:
                 del pending[token]
         try:
-            if value.kind == "request-confirm" and meeting_requests is not None:
+            if value.kind == "review-browse":
+                await show_review(message, *value.value)
+            elif value.kind == "review-defer":
+                editing = None
+                await send(message, "Оставлено на проверке. Новое уведомление не отправлено.", review_sections())
+            elif value.kind in {"review-confirm", "review-edit", "review-photo"} and planner_reviews is not None:
+                item, key, *decision = value.value
+                card = await asyncio.to_thread(planner_reviews.card, item)
+                if card is None or card.key != key:
+                    await send(message, "Карточка изменилась. Откройте /pending заново.")
+                    return
+                if value.kind == "review-confirm" and decision[0] in (card.action, "dismiss"):
+                    await send(message, _review_details(card) + "\n\nПодтвердите изменение.",
+                               [button("Подтвердить", "review-decide", (item, key, decision[0])),
+                                button("Не применять", "dismiss", None)], protect=True)
+                elif value.kind == "review-edit" and card.can_edit:
+                    editing = _Pending(monotonic() + 300, "review-edit", (item, key))
+                    await send(message, "Пришлите одним приватным сообщением:\nкатегория | 09:00 | 10:00\n"
+                               "или категория | 09:00 | 10:00 | минуты до | минуты после\n"
+                               "Используйте название, ключ или псевдоним объявленной категории; /rules — список. "
+                               "Дата остаётся из карточки. /menu или любая команда — выйти без изменения.")
+                elif value.kind == "review-photo" and card.can_preview:
+                    await photo(message, item, key)
+            elif value.kind == "review-decide" and planner_reviews is not None:
+                await send(message, await asyncio.to_thread(planner_reviews.decide, *value.value))
+            elif value.kind == "review-correct" and planner_reviews is not None:
+                await send(message, await asyncio.to_thread(planner_reviews.apply_correction, *value.value))
+            elif value.kind == "request-confirm" and meeting_requests is not None:
                 item_id, decision, version = value.value
                 item = await asyncio.to_thread(meeting_requests.get, item_id)
                 if item.version != version:
@@ -386,8 +585,6 @@ def build_dispatcher(
                 await receipt(message, await asyncio.to_thread(service.apply, mutation, expected=revision, confirmed=True))
             elif value.kind == "undo":
                 await receipt(message, await asyncio.to_thread(service.undo, value.value))
-            elif value.kind == "planner" and pending_decision is not None:
-                await send(message, await asyncio.to_thread(pending_decision, *value.value))
             elif value.kind == "text":
                 await text(message, value.value)
             elif value.kind == "action":

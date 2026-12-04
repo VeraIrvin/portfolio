@@ -139,8 +139,17 @@ def _owner_override(connection, target):
     )).first() is not None
 
 
+_REVIEW_PROVENANCE = frozenset({"time_source", "duration_source"})
+
+
+def _pending_key(kind, object_id, proposal, generation):
+    if _REVIEW_PROVENANCE.intersection(proposal):
+        proposal = {key: value for key, value in proposal.items() if key not in _REVIEW_PROVENANCE}
+    return _hash([kind, object_id, proposal, generation])
+
+
 def _queue(connection, source, kind, proposal, object_id=None, generation=None):
-    key = _hash([kind, object_id, proposal, generation])
+    key = _pending_key(kind, object_id, proposal, generation)
     row = connection.execute(select(pending).where(
         pending.c.source == source, pending.c.key == key,
     ).order_by(pending.c.id.desc())).first()
@@ -148,6 +157,10 @@ def _queue(connection, source, kind, proposal, object_id=None, generation=None):
         connection.execute(insert(pending).values(source=source, key=key, kind=kind,
             proposal=_json(proposal), object_id=object_id, state="pending"))
         return 1
+    if row.state == "pending" and _REVIEW_PROVENANCE.intersection(proposal):
+        enriched = _json(proposal)
+        if row.proposal != enriched:
+            connection.execute(update(pending).where(pending.c.id == row.id).values(proposal=enriched))
     return int(row.state == "pending")
 
 
@@ -283,7 +296,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
     active_reviews = set()
 
     def queue_review(kind, proposal):
-        active_reviews.add(_hash([kind, None, proposal, None]))
+        active_reviews.add(_pending_key(kind, None, proposal, None))
         return _queue(connection, source, kind, proposal)
 
     for review in _layout_reviews(payload):
@@ -320,6 +333,8 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
                             end=candidate.end.replace(tzinfo=MOSCOW).isoformat(),
                             before=candidate.buffer_before_minutes, after=candidate.buffer_after_minutes,
                             defaults=_defaults(defaults))
+                        if candidate.duration_source:
+                            review.update(time_source=candidate.origin, duration_source=candidate.duration_source)
                         # Preserve the approval contract used by the already deployed bot and Mini App.
                         kind = "ocr_add"
                 report["pending"] += queue_review(kind, review)
@@ -549,7 +564,8 @@ def list_pending(database, page: int = 0) -> str:
         engine.dispose()
 
 
-def resolve_pending(database, id: int, decision: str) -> str:
+def resolve_pending(database, id: int, decision: str, *, expected_key: str | None = None,
+                    correction=None) -> str:
     if type(id) is not int or id <= 0 or decision not in ("dismiss", "approve", "delete", "approve deletion", "approve_deletion"):
         raise OwnerError("Укажите идентификатор и решение: dismiss, approve или delete.")
     engine = create_db_engine(Path(database))
@@ -559,20 +575,30 @@ def resolve_pending(database, id: int, decision: str) -> str:
             row = connection.execute(select(pending).where(pending.c.id == id, pending.c.state == "pending")).one_or_none()
             if row is None:
                 raise OwnerError("Предложение уже обработано или не найдено.")
+            if expected_key is not None and row.key != expected_key:
+                raise OwnerError("Предложение устарело; откройте карточку заново.")
+            kind = row.kind
+            corrected = None
+            if correction is not None:
+                if decision != "approve" or expected_key is None:
+                    raise OwnerError("Исправление требует отдельного подтверждения.")
+                corrected = correction(connection, row)
+                kind = "import_add"
             if decision == "dismiss":
                 connection.execute(update(pending).where(pending.c.id == id).values(state="dismissed"))
                 connection.commit()
                 return "Предложение отклонено."
-            if row.kind in ("add", "ocr_add", "import_add") and decision == "approve":
-                proposal = json.loads(row.proposal)
+            if kind in ("add", "ocr_add", "import_add") and decision == "approve":
+                proposal = corrected if corrected is not None else json.loads(row.proposal)
                 categories, catalog = _catalog(connection)
                 category = categories.get(proposal["category_key"])
                 if (category is None or category.id != proposal["category_id"] or
                         category.name != proposal["title"] or
-                        (category.before or 0) != proposal["before"] or
-                        (category.after or 0) != proposal["after"]):
+                        (corrected is None and (
+                            (category.before or 0) != proposal["before"] or
+                            (category.after or 0) != proposal["after"]))):
                     raise OwnerError("Категория изменена; повторите импорт перед подтверждением.")
-                if row.kind in ("ocr_add", "import_add"):
+                if kind in ("ocr_add", "import_add"):
                     defaults = next(item for item in catalog if item["key"] == category.slug)
                     if proposal["defaults"] != _defaults(defaults):
                         raise OwnerError("Категория изменена; повторите импорт перед подтверждением.")
@@ -601,11 +627,12 @@ def resolve_pending(database, id: int, decision: str) -> str:
                        for entry in private_events(read_calendar(connection, window), window, load_work_calendar())):
                     raise OwnerError("Такое событие уже есть; отклоните предложение.")
                 target = _write(connection, proposal)
-                if row.kind in ("ocr_add", "import_add"):
-                    if row.kind == "ocr_add":
+                if kind in ("ocr_add", "import_add"):
+                    if kind == "ocr_add" or corrected is not None:
                         target["ocr"] = True
                     proposal = {key: value for key, value in proposal.items()
-                                if key not in ("date", "reason", "evidence", "defaults")}
+                                if key not in ("date", "reason", "evidence", "defaults")
+                                and key not in _REVIEW_PROVENANCE}
                 _remember(connection, row.source, "owner-approved", proposal, target)
                 connection.execute(update(pending).where(pending.c.id == id).values(state="approved"))
                 connection.commit()
