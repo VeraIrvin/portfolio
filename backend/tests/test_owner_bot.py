@@ -829,14 +829,63 @@ def test_review_unknown_values_and_sections_do_not_offer_invalid_actions():
         reviews.item.end = reviews.item.before = reviews.item.after = None
         _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
         await feed(bot, dispatcher, message=message("/pending"))
-        assert "нет записей" in sent(session)[-1].text
-        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Нужно уточнить")))
+        assert "Нужно уточнить" in sent(session)[-1].text
+        assert reviews.browsed == [("ready", None, 1), ("clarify", None, 1)]
         assert "Длительность: неизвестна" in sent(session)[-1].text
         assert "Дорога до: неизвестно; после: неизвестно" in sent(session)[-1].text
         labels = [item.text for row in sent(session)[-1].reply_markup.inline_keyboard for item in row]
         assert "Подтвердить" not in labels and "Отменить событие" not in labels
         await feed(bot, dispatcher, callback_query=callback(labeled(session, "Следующая")))
         assert reviews.browsed[-1] == ("clarify", reviews.item.id, 1)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("section", ["ready", "clarify", "import", None])
+@pytest.mark.parametrize("entry", ["command", "menu"])
+def test_pending_default_falls_back_but_explicit_sections_stay_empty(section, entry):
+    async def scenario():
+        reviews = Reviews()
+        reviews.item.section = section
+        reviews.item.action = "approve" if section == "ready" else None
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        if entry == "command":
+            await feed(bot, dispatcher, message=message("/pending"))
+        else:
+            await feed(bot, dispatcher, callback_query=callback("menu:pending"))
+        selected = ["ready", "clarify", "import"]
+        expected = selected[:selected.index(section) + 1] if section else selected
+        assert reviews.browsed == [(value, None, 1) for value in expected]
+        if section:
+            assert f"Проверка №{reviews.item.id}" in sent(session)[-1].text
+            assert sent(session)[-1].protect_content is True
+        else:
+            assert sent(session)[-1].text == "Нет ожидающих предложений."
+        empty_label = "Нужно уточнить" if section == "ready" else "Готово к решению"
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, empty_label)))
+        assert sent(session)[-1].text == "В этом разделе нет записей."
+    asyncio.run(scenario())
+
+
+def test_clarify_notification_opens_editable_card_and_next_preserves_position():
+    async def scenario():
+        reviews, crops = Reviews(), []
+        reviews.item.section = "clarify"
+        reviews.item.action = None
+        reviews.item.title = None
+        reviews.item.end = None
+        text, keyboard = review_notification(reviews.item)
+        controls = [item for row in keyboard.inline_keyboard for item in row]
+        assert "Категория не определена" in text
+        assert not any(item.callback_data.startswith("review:approve:") for item in controls)
+        _, session, _, bot, dispatcher = harness(
+            planner_reviews=reviews, review_preview=lambda *args: crops.append(args))
+        await feed(bot, dispatcher, callback_query=callback(controls[0].callback_data))
+        assert labeled(session, "Уточнить / Исправить")
+        next_card = next(item.callback_data for item in controls if item.text == "Следующая")
+        await feed(bot, dispatcher, callback_query=callback(next_card))
+        assert reviews.browsed[-1] == ("clarify", reviews.item.id, 1)
+        assert not reviews.decisions and not crops
+        assert not any(isinstance(call, SendPhoto) for call in session.calls)
     asyncio.run(scenario())
 
 

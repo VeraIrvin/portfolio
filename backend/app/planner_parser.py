@@ -27,6 +27,29 @@ MAX_CELL_TEXT = 8192
 WEEKDAYS = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
 MONTHS = tuple(calendar.month_name[i].upper() for i in range(1, 13))
 
+# Only the standalone, owner-identified Goodnotes artwork, not a document hash.
+# Match decoded pixels independently of the PDF version, placement or date.
+_VACATION_ARTWORK = (1500, 313, "1225d44c5b968f5fa00458c84681bb8125e0f4087125252de3248c7471a530f9",
+                     "e7772d93e5f4a051f570f3cb6d861b378327ea79a9dd7b07e471bdd46f52ecd7")
+
+
+def _vacation_artwork_rects(page):
+    width, height, digest, mask_digest = _VACATION_ARTWORK
+    rects = set()
+    checked = set()
+    for xref, mask, w, h, *_ in page.get_images():
+        if (w, h) != (width, height) or xref in checked:
+            continue
+        checked.add(xref)
+        pixmap = pymupdf.Pixmap(page.parent, xref)
+        if hashlib.sha256(pixmap.samples_mv).hexdigest() != digest:
+            continue
+        actual_mask = hashlib.sha256(page.parent.xref_stream(mask) or b"").hexdigest() if mask else None
+        if actual_mask != mask_digest:
+            continue
+        rects.update(tuple(box) for box in page.get_image_rects(xref))
+    return rects
+
 
 class ParserFailure(Exception):
     """Neutral validation failure, containing neither input text nor paths."""
@@ -133,7 +156,7 @@ def _date_decoration(kind, box, rect):
             and box.x1 <= rect.x0 + 19 and box.y1 <= rect.y0 + min(30, rect.height * .4))
 
 
-def _cell(page, day, month, rect, visual):
+def _cell(page, day, month, rect, visual, vacation_rects=()):
     spans = []
     text_size = 0
     visual = [(kind, bounds) for kind, bounds in visual
@@ -169,6 +192,7 @@ def _cell(page, day, month, rect, visual):
                        if span["visible"] and span["text"].strip() == str(day.day)
                        and span["bbox"][0] <= rect.x0 + 6 and span["bbox"][1] <= rect.y0 + 5), None)
     graphics = []
+    vacation_sticker = False
     for index, (kind, bounds) in enumerate(visual):
         if kind.endswith("text"):
             continue
@@ -179,6 +203,11 @@ def _cell(page, day, month, rect, visual):
         if (date_label is not None and _date_decoration(kind, box, rect) and
                 any(later.endswith("text") and pymupdf.Rect(area).intersects(date_label)
                     for later, area in visual[index + 1:])):
+            continue
+        if (kind == "fill-image" and tuple(bounds) in vacation_rects
+                and rect.contains(pymupdf.Rect(bounds))
+                and not any(pymupdf.Rect(area).intersects(box) for _, area in visual[index + 1:])):
+            vacation_sticker = True
             continue
         mark = page.get_pixmap(matrix=pymupdf.Matrix(1, 1),
                                colorspace=pymupdf.csGRAY, alpha=False, clip=box)
@@ -201,12 +230,15 @@ def _cell(page, day, month, rect, visual):
     render_hash = hashlib.sha256()
     render_hash.update(f"{pix.width}:{pix.height}:".encode())
     render_hash.update(pix.samples_mv)
-    return {"date": day.isoformat(), "month": month, "page": page.number,
-            "bbox": _bbox(rect), "spans": spans, "graphics": graphics,
-            "evidence_version": 1,
-            "text_fingerprint": hashlib.sha256(json.dumps(spans, ensure_ascii=False,
-                separators=(",", ":")).encode()).hexdigest(),
-            "render_fingerprint": render_hash.hexdigest()}
+    result = {"date": day.isoformat(), "month": month, "page": page.number,
+              "bbox": _bbox(rect), "spans": spans, "graphics": graphics,
+              "evidence_version": 1,
+              "text_fingerprint": hashlib.sha256(json.dumps(spans, ensure_ascii=False,
+                  separators=(",", ":")).encode()).hexdigest(),
+              "render_fingerprint": render_hash.hexdigest()}
+    if vacation_sticker:
+        result["vacation_sticker"] = True
+    return result
 
 
 def _analyze(path, horizon_start, horizon_end, reuse_ocr=None):
@@ -279,6 +311,7 @@ def _analyze(path, horizon_start, horizon_end, reuse_ocr=None):
             ) > (horizon_end.year, horizon_end.month):
                 continue
             visual = _template_background(page)
+            vacation_rects = _vacation_artwork_rects(page)
             columns, ys = grid
             for number in range(1, calendar.monthrange(year, month)[1] + 1):
                 day = date(year, month, number)
@@ -287,7 +320,7 @@ def _analyze(path, horizon_start, horizon_end, reuse_ocr=None):
                 row, col = divmod(number - 1 + date(year, month, 1).weekday(), 7)
                 left, right = columns[col]
                 cell = _cell(page, day, key,
-                    pymupdf.Rect(left + .8, ys[row] + .8, right - .8, ys[row + 1] - .8), visual)
+                    pymupdf.Rect(left + .8, ys[row] + .8, right - .8, ys[row + 1] - .8), visual, vacation_rects)
                 if ocr.enabled and cell["graphics"]:
                     cell["ocr_key"] = ocr_cell_key(cell, signature=ocr.signature)
                     reading = reusable_ocr(reuse_ocr.get(cell["ocr_key"]))

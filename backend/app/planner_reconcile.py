@@ -330,6 +330,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
                 kind = "review"
                 if candidate.start is not None:
                     review["start"] = candidate.start.replace(tzinfo=MOSCOW).isoformat()
+                    review["time_source"] = candidate.origin
                 if candidate.category_key:
                     category = categories[candidate.category_key]
                     review["title"] = category.name
@@ -345,7 +346,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
                             before=candidate.buffer_before_minutes, after=candidate.buffer_after_minutes,
                             defaults=_defaults(defaults))
                         if candidate.duration_source:
-                            review.update(time_source=candidate.origin, duration_source=candidate.duration_source)
+                            review["duration_source"] = candidate.duration_source
                         # Preserve the approval contract used by the already deployed bot and Mini App.
                         kind = "ocr_add"
                 report["pending"] += queue_review(kind, review)

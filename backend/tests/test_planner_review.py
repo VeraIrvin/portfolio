@@ -79,6 +79,56 @@ def test_navigation_sections_and_upcoming_priority(review):
     assert service.notification(diagnostic.id, unclear.id, now=NOW) is None
 
 
+@pytest.mark.parametrize('facts', [
+    {'start': '2098-06-11T16:00:00+03:00'},
+    {'title': 'Synthetic'},
+])
+def test_notification_offers_useful_clarification_without_approval(review, facts):
+    service, engine = review
+    diagnostic = queue(engine, day='2098-06', reason='unknown_layout')
+    blank = queue(engine)
+    useful = queue(engine, **facts)
+    card = service.notification(diagnostic.id, useful.id, now=NOW)
+    assert card.id == useful.id and card.section == 'clarify'
+    assert card.can_edit and card.action is None
+    assert service.notification(diagnostic.id, blank.id, now=NOW) is None
+    complete = ready(engine, '2098-06-13')
+    assert service.notification(diagnostic.id, complete.id, now=NOW).id == complete.id
+
+
+def test_notification_saturday_appointment_needs_clarification(review):
+    service, engine = review
+    row = queue(engine, day='2098-06-14', reason='missing_time', title='Synthetic')
+    assert datetime.fromisoformat('2098-06-14').weekday() == 5
+    card = service.notification(row.id, row.id, now=NOW)
+    assert card.id == row.id and card.start is None and card.can_edit
+    assert card.action is None
+
+
+def test_notification_saturday_visible_note_without_time_or_category(review):
+    service, engine = review
+    blank = queue(engine, day='2098-06-13')
+    note = queue(engine, day='2098-06-14', reason='unresolved_native_note')
+    card = service.notification(blank.id, note.id, now=NOW)
+    assert card.id == note.id and card.can_edit and card.has_visible_note
+    assert card.start is None and card.title is None and card.action is None
+    assert 'запись' in card.reason
+    correction = service.prepare_correction(note.id, note.key, 'sample | 16:00 | 17:00')
+    assert correction.start == datetime(2098, 6, 14, 16, tzinfo=MOSCOW)
+
+
+def test_notification_skips_future_blank_month_and_unsafe_input(review):
+    service, engine = review
+    first = queue(engine, day='2098-07', reason='unknown_layout')
+    for day in range(1, 32):
+        queue(engine, day=f'2098-07-{day:02d}')
+    queue(engine, day='2098-07-01', title='untrusted document text')
+    queue(engine, day='2098-07-02', start='not-a-clock')
+    last = queue(engine, day='2098-07-03', reason='unsupported_instruction',
+                 title='Synthetic', start='2098-07-03T16:00:00+03:00')
+    assert service.notification(first.id, last.id, now=NOW) is None
+
+
 def test_date_only_cards_use_moscow_day(review):
     service, engine = review
     row = queue(engine, day='2098-06-11')

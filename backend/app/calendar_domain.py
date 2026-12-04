@@ -190,6 +190,12 @@ def private_events(inputs: CalendarInputs, window: Span, calendar: WorkCalendar)
     for item in overrides.values():
         if (timing := item.replacement) is not None and timing.busy.overlaps(window):
             routine = routines[item.routine]
+            if (
+                not item.manual
+                and (routine.skip_vacation or routine.mode != "regular")
+                and timing.event.start.astimezone(MOSCOW).date() in inputs.vacations
+            ):
+                continue
             yield Event(
                 routine.category, timing, f"r:{item.routine}:{item.original_day.isoformat()}",
                 item.title if item.title is not None else routine.title, routine.category_key,

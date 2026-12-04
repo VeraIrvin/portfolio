@@ -27,7 +27,8 @@ def _hash(value):
 def recognize_changed_cells(connection, payload, source, catalog):
     """Keep the active horizon only; reuse a cell when evidence and policy agree."""
     previous = {row.day: row for row in connection.execute(select(cells).where(cells.c.source == source))}
-    evidence = {cell["date"]: (cell.get("text_fingerprint"), cell.get("render_fingerprint"), cell.get("ocr"))
+    evidence = {cell["date"]: (cell.get("text_fingerprint"), cell.get("render_fingerprint"),
+                               cell.get("ocr"), cell.get("vacation_sticker"))
                 if "text_fingerprint" in cell and "render_fingerprint" in cell else _hash(cell)
                 for cell in payload.get("cells", ())}
     policy = _hash(["ocr-review-v1", payload.get("recognition_input_version"),

@@ -61,7 +61,7 @@ RETRYABLE_FAILURES = frozenset({
     "drive_scope", "drive_file_permission", "drive_policy", "drive_api_disabled",
     "dropbox_transport", "dropbox_timeout",
 })
-RECOGNITION_VERSION = 6
+RECOGNITION_VERSION = 7
 MAX_OCR_REUSE_BYTES = 512 * 1024
 OCR_ENV = (
     "SCHEDULE_PLANNER_OCR", "SCHEDULE_PLANNER_TESSERACT",
@@ -489,26 +489,24 @@ class SyncWorker:
         with self.engine.begin() as connection:
             if payload is not None:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
-                # IDs allocated by this transaction are the notification batch, not the existing queue.
+                # IDs allocated by this transaction are new, not the existing queue.
                 prior = connection.scalar(select(func.max(planner_pending.c.id))) or 0
                 if reprocess:
                     payload["reprocess"] = True
                 accepted = data["accepted"]
                 result = self._reconcile(connection, payload, accepted["sha256"], accepted["horizon"])
                 if result.get("new_pending"):
-                    start = func.json_extract(planner_pending.c.proposal, "$.start")
-                    end = func.json_extract(planner_pending.c.proposal, "$.end")
-                    first, last = connection.execute(select(
-                        func.min(planner_pending.c.id), func.max(planner_pending.c.id),
-                    ).where(
+                    proposal = planner_pending.c.proposal
+                    for item in connection.scalars(select(planner_pending.c.id).where(
                         planner_pending.c.id > prior, planner_pending.c.source == "planner",
                         planner_pending.c.state == "pending",
-                        planner_pending.c.kind.in_(("add", "ocr_add", "delete")),
-                        start.is_not(None), end.is_not(None),
-                    )).one()
-                    if first is not None:
-                        enqueue_notice(connection, f"planner-review:{first}:{last}",
-                                       "Есть новые предложения Goodnotes на подтверждение.")
+                        planner_pending.c.kind.in_(("add", "ocr_add", "delete"))
+                        | func.json_extract(proposal, "$.start").is_not(None)
+                        | func.json_extract(proposal, "$.title").is_not(None)
+                        | (func.json_extract(proposal, "$.reason") == "unresolved_native_note"),
+                    ).order_by(planner_pending.c.id)):
+                        enqueue_notice(connection, f"planner-review:{item}:{item}",
+                                       "Есть новая запись Goodnotes для проверки.")
                 if notice or result["added"] or result["updated"] or result.get("new_pending", 0):
                     key = notice[0] if notice else "sync-horizon:" + ":".join((
                         accepted["sha256"], *accepted["horizon"], str(RECOGNITION_VERSION),

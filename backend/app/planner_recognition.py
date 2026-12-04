@@ -67,12 +67,13 @@ def _clock(value):
     return time(int(hour), int(minute or 0))
 
 def _entry_lines(lines, aliases=()):
-    """Pair a lone clock with a label; review may join an exact wrapped alias."""
+    """Pair a lone clock with a label; never absorb a separate vacation marker."""
     entries = []
     index = 0
     while index < len(lines):
         text = lines[index]
-        if _TIMES.fullmatch(text.strip()) and index + 1 < len(lines) and not _TIMES.search(lines[index + 1]):
+        if (_TIMES.fullmatch(text.strip()) and index + 1 < len(lines)
+                and not _TIMES.search(lines[index + 1]) and _normal(lines[index + 1]) not in _VACATION_MARKERS):
             label = index + 1
             wrapped = label + 1
             if (aliases and wrapped < len(lines) and not _TIMES.search(lines[wrapped])
@@ -83,7 +84,8 @@ def _entry_lines(lines, aliases=()):
             else:
                 text += " " + lines[label]
                 index = label
-        elif not _TIMES.search(text) and index + 1 < len(lines) and _TIMES.fullmatch(lines[index + 1].strip()):
+        elif (_normal(text) not in _VACATION_MARKERS and not _TIMES.search(text)
+              and index + 1 < len(lines) and _TIMES.fullmatch(lines[index + 1].strip())):
             index += 1
             text += " " + lines[index]
         entries.extend(part.strip() for part in text.split(";") if part.strip())
@@ -96,6 +98,8 @@ def sanitize_ocr(lines: list[str]) -> dict:
     """Reduce ephemeral OCR to opaque labels and strictly parsed clock atoms."""
     entries = []
     # A separate cancellation/instruction line must not leave a positive sibling.
+    # An exact day marker is not a travel instruction for adjacent appointments.
+    lines = [line for line in lines if _normal(line) not in _VACATION_MARKERS]
     if any(_INSTRUCTIONS.search(line) or _SPECIAL.search(line) for line in lines):
         return {"status": "read", "entries": []}
     for line in _entry_lines(lines):
@@ -104,12 +108,11 @@ def sanitize_ocr(lines: list[str]) -> dict:
             continue
         match = times[0] if times else None
         label = _normal(line[:match.start()] + " " + line[match.end():] if match else line)
-        if not label:
-            continue
-        entries.append(dict(label_hash=_fingerprint(label),
-                            start=_clock(match["start"]).isoformat(timespec="minutes") if match else None,
-                            end=_clock(match["end"]).isoformat(timespec="minutes")
-                            if match and match["end"] else None))
+        if label or match:
+            entries.append(dict(label_hash=_fingerprint(label),
+                                start=_clock(match["start"]).isoformat(timespec="minutes") if match else None,
+                                end=_clock(match["end"]).isoformat(timespec="minutes")
+                                if match and match["end"] else None))
     return {"status": "read", "entries": entries}
 
 
@@ -134,7 +137,15 @@ def _recognize_ocr(cell, catalog):
         matches = labels.get(entry.get("label_hash"), ())
         identity = _fingerprint([evidence, index])
         if len(matches) != 1:
-            results.append(review.model_copy(update={"evidence_fingerprint": identity}))
+            start = entry.get("start")
+            if start:
+                results.append(review.model_copy(update={
+                    "reason": "unknown_or_ambiguous_category",
+                    "start": datetime.combine(date.fromisoformat(cell["date"]), time.fromisoformat(start)),
+                    "evidence_fingerprint": identity,
+                }))
+            else:
+                results.append(review.model_copy(update={"evidence_fingerprint": identity}))
             continue
         category = matches[0]
         # Reuse the native deterministic parser, never an OCR-specific clock grammar.
@@ -191,17 +202,24 @@ def recognize(cell: dict, categories: Iterable) -> list[Candidate]:
     """Preserve native evidence and its safety vetoes; OCR is review-only."""
     catalog = list(categories)
     native = _recognize_native(cell, catalog)
-    if any(item.status in ("recognized", "marker", "vacation")
-           or item.reason in ("unsafe_text", "unsupported_instruction", "travel_or_vacation", "native_review_complete")
-           for item in native):
+    if cell.get("vacation_sticker"):
+        native.insert(0, Candidate(status="vacation", reason="vacation_marker",
+                                   evidence_fingerprint=_fingerprint([cell["date"], "vacation_sticker"])))
+    appointments = [item for item in native if item.status != "vacation"]
+    if any(item.status in ("recognized", "marker")
+           or item.start is not None or item.reason in (
+               "unsafe_text", "unsupported_instruction", "travel_or_vacation", "unresolved_native_note")
+           for item in appointments):
         return native
     if cell.get("ocr") is not None:
         if any(_INSTRUCTIONS.search(text) or _SPECIAL.search(text)
-               for text in map(_join_fragments, _lines(cell))):
+               for text in map(_join_fragments, _lines(cell))
+               if _normal(text) not in _VACATION_MARKERS):
             return native
         ocr = _recognize_ocr(cell, catalog)
-        if any(item.reason == "ocr_complete" for item in ocr) or not any(item.category_key for item in native):
-            return ocr
+        if (any(item.reason == "ocr_complete" or item.start for item in ocr)
+                or not any(item.category_key for item in appointments)):
+            return [item for item in native if item.status == "vacation"] + ocr
     return native
 
 
@@ -254,7 +272,7 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
     lines = [_join_fragments(row) for row in rows]
     if review_only and any(_INSTRUCTIONS.search(line) for line in lines):
         return [pending("unsupported_instruction")]
-    entries = _entry_lines(lines, aliases=labels if review_only else ())
+    entries = _entry_lines(lines, aliases=labels)
     results = []
     for position, text in enumerate(entries):
         evidence = _fingerprint([identity, position, text])
@@ -262,9 +280,6 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
             results.append(pending("unsupported_instruction", evidence))
             continue
         if _normal(text) in _VACATION_MARKERS:
-            if review_only:
-                results.append(pending("travel_or_vacation", evidence))
-                continue
             results.append(Candidate(status="vacation", reason="vacation_marker", evidence_fingerprint=evidence))
             continue
         if _SPECIAL.search(text):
@@ -281,6 +296,9 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
             if len(matching) == 1:
                 results.append(pending("missing_or_ambiguous_time", evidence, category_key=_get(matching[0], "key")))
                 continue
+            if re.fullmatch(r"[^\W\d_]+(?:[ '-]+[^\W\d_]+)*", text, re.UNICODE):
+                results.append(pending("unresolved_native_note", evidence))
+                continue
         if len(times) != 1:
             results.append(pending("missing_or_ambiguous_time", evidence))
             continue
@@ -290,7 +308,8 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
         if not review_only and not label and len(entries) == 1 and len(sticker_categories) == 1:
             matches = sticker_categories
         if len(matches) != 1:
-            results.append(pending("unknown_or_ambiguous_category", evidence))
+            results.append(pending("unknown_or_ambiguous_category", evidence,
+                                   start=datetime.combine(date.fromisoformat(cell["date"]), _clock(match["start"]))))
             continue
         category = matches[0]
         if sticker_categories and any(_get(item, "key") != _get(category, "key") for item in sticker_categories):

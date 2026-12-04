@@ -44,6 +44,7 @@ class ReviewCard:
     can_preview: bool
     time_source: str | None = None
     duration_source: str | None = None
+    has_visible_note: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ _EDITABLE = frozenset({
     'missing_time', 'missing_or_ambiguous_time', 'missing_duration',
     'missing_travel_buffer', 'unknown_or_ambiguous_category', 'ocr_partial',
     'ocr_complete', 'native_review_complete', 'manual_import',
+    'unresolved_native_note',
 })
 _REASONS = {
     'unknown_layout': 'Нет проверенной месячной страницы. Расписание сохранено.',
@@ -73,6 +75,7 @@ _REASONS = {
     'ocr_complete': 'Проверьте распознанную категорию и время.',
     'native_review_complete': 'Проверьте категорию и время в планере.',
     'manual_import': 'Проверьте категорию и время импортированного события.',
+    'unresolved_native_note': 'В ячейке есть запись. Уточните категорию и время события.',
     'regular_requires_edit': 'Регулярное событие измените вручную.',
     'unsupported_instruction': 'Перенос, отмену или повторение задайте вручную.',
     'travel_or_vacation': 'Поездку или отпуск задайте вручную.',
@@ -191,7 +194,8 @@ def _card(connection, row, categories, catalog):
                       start, end if valid_time else None, before if _number(before) else None,
                       after if _number(after) else None, label, action, editable,
                       row.source == 'planner' and section != 'import' and len(day) == 10,
-                      proposal.get('time_source'), proposal.get('duration_source'))
+                      proposal.get('time_source'), proposal.get('duration_source'),
+                      reason == 'unresolved_native_note')
 
 
 def _upcoming(card, now):
@@ -242,10 +246,13 @@ class PlannerReviews:
 
     def notification(self, first: int, last: int, *, now: datetime | None = None) -> ReviewCard | None:
         now = (now or datetime.now(MOSCOW)).astimezone(MOSCOW)
-        cards = [card for card in self._cards(first=first, last=last)
-                 if card.section == 'ready' and _upcoming(card, now)]
-        return min(cards, key=lambda card: (card.date, card.start.isoformat() if card.start else '', card.id),
-                   default=None)
+        cards = (card for card in self._cards(first=first, last=last)
+                 if _upcoming(card, now) and (
+                     card.section == 'ready' or
+                     (card.section == 'clarify' and card.can_edit
+                      and (card.start is not None or card.title is not None or card.has_visible_note))))
+        return min(cards, key=lambda card: (card.section != 'ready', card.date,
+                   card.start.isoformat() if card.start else '', card.id), default=None)
 
     def decide(self, item: int, key: str, decision: str) -> str:
         if not isinstance(key, str) or not key:

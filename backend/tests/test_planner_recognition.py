@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from datetime import date, datetime
@@ -55,7 +56,8 @@ def test_geometry_fragments_multiline_and_multiple_events():
 def test_ambiguous_and_policy_entries_stay_pending(text, reason):
     result, = recognize(cell(text), CATALOG)
     assert result.status == "pending" and result.reason == reason
-    assert result.start is result.end is None
+    assert result.end is None
+    assert result.start == (datetime(2027, 1, 1, 9) if text == "09:00 Unknown" else None)
     assert result.category_key == ("lesson" if text == "Class" else None)
 
 
@@ -96,6 +98,28 @@ def test_separate_raster_does_not_veto_complete_native_entry(text):
     assert result.category_key == "lesson" and result.start == datetime(2027, 1, 1, 9)
     assert result.duration_minutes == (90 if "-" in text else 45)
     assert (result.buffer_before_minutes, result.buffer_after_minutes) == (10, 5)
+
+
+@pytest.mark.parametrize("sticker", [False, True])
+def test_vacation_and_same_day_appointments_are_independent(sticker):
+    value = cell("Class", "16:00", *([] if sticker else ["Vacation"]))
+    if sticker:
+        value["vacation_sticker"] = True
+    result = recognize(value, CATALOG)
+    assert any(item.status == "vacation" for item in result)
+    appointment, = [item for item in result if item.status != "vacation"]
+    assert appointment.status == "recognized" and appointment.start.hour == 16
+
+
+def test_saturday_unclassified_notes_preserve_clock_without_exposing_text():
+    value = cell("Unlisted activity 16:00", "Another note")
+    value["date"] = "2027-01-02"
+    timed, untimed = recognize(value, CATALOG)
+    assert timed.status == untimed.status == "pending"
+    assert timed.start == datetime(2027, 1, 2, 16) and timed.end is None
+    assert untimed.reason == "unresolved_native_note" and untimed.start is None
+    assert "Unlisted" not in timed.model_dump_json()
+    assert "Another" not in untimed.model_dump_json()
 
 
 @pytest.mark.parametrize("kind,bounds", [
@@ -256,6 +280,32 @@ def test_pdf_raster_decoration_requires_spatially_independent_text(tmp_path, ove
     assert result.status == ("pending" if overlap else "recognized")
 
 
+@pytest.mark.parametrize("asset", ["known", "wrong", "covered"])
+def test_known_raster_vacation_is_verified_in_the_pdf(tmp_path, monkeypatch, asset):
+    image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 24, 8), False)
+    image.clear_with(100)
+    expected = hashlib.sha256(image.samples_mv).hexdigest()
+    monkeypatch.setattr(parser, "_VACATION_ARTWORK", (24, 8, expected, None))
+    if asset == "wrong":
+        image.clear_with(60)
+
+    def build(document):
+        page = _month(document)
+        page.insert_text((490, 110), "16:00 Class", fontsize=9)
+        box = pymupdf.Rect(490, 128, 550, 148)
+        page.insert_image(box, pixmap=image)
+        if asset == "covered":
+            page.draw_rect(box, fill=(1, 1, 1), color=None)
+
+    day = date(2027, 1, 1)
+    value, = parser.analyze_pdf(_save(tmp_path, build), horizon_start=day, horizon_end=day)["cells"]
+    results = recognize(value, CATALOG)
+    assert any(item.status == "vacation" for item in results) == (asset == "known")
+    appointment, = [item for item in results if item.status != "vacation"]
+    assert appointment.start == datetime(2027, 1, 1, 16)
+    assert appointment.status == ("pending" if asset == "covered" else "recognized")
+
+
 @pytest.mark.skipif(not os.environ.get("PLANNER_PRIVATE_PDF"), reason="Local private fixture not configured")
 def test_private_pdf_aggregate_only():
     # No private text, coordinates, fingerprints or paths in assertion diagnostics.
@@ -295,17 +345,28 @@ def test_ocr_is_typed_review_only_and_redacts_unknown_labels():
     assert complete.status == unknown.status == "pending"
     assert complete.origin == unknown.origin == "ocr"
     assert complete.category_key == "lesson" and complete.start == datetime(2027, 1, 1, 9)
-    assert unknown.category_key is unknown.start is unknown.end is None
+    assert unknown.category_key is unknown.end is None
+    assert unknown.start == datetime(2027, 1, 1, 14)
     assert "Private synthetic label" not in complete.model_dump_json() + unknown.model_dump_json()
 
 
 @pytest.mark.parametrize("line", ["cancel Class", "move Class", "repeat Class",
-                                  "Vacation", "travel", "trip"])
+                                  "09:00 Vacation", "travel", "trip"])
 def test_ocr_instructions_invalidate_positive_sibling(line):
     value = cell()
     value["ocr"] = sanitize_ocr(["09:00 Class", line])
     result, = recognize(value, CATALOG)
     assert result.status == "pending" and result.start is result.category_key is None
+
+
+def test_ocr_on_vacation_does_not_drop_the_recognized_clock():
+    value = cell()
+    value["vacation_sticker"] = True
+    value["ocr"] = sanitize_ocr(["Vacation", "16:00"])
+    vacation, partial = recognize(value, CATALOG)
+    assert vacation.status == "vacation"
+    assert partial.status == "pending" and partial.start == datetime(2027, 1, 1, 16)
+    assert partial.category_key is partial.end is None
 
 
 @pytest.mark.parametrize("lines", [["Class"], ["Class 24:00"], ["Class 09:99"]])
@@ -329,7 +390,8 @@ def test_ocr_ambiguous_category_never_picks_catalog_order():
     value = cell()
     value["ocr"] = sanitize_ocr(["09:00 Class"])
     result, = recognize(value, [*CATALOG, dict(CATALOG[0], key="other")])
-    assert result.category_key is result.start is None
+    assert result.category_key is result.end is None
+    assert result.start == datetime(2027, 1, 1, 9)
 
 
 @pytest.mark.parametrize("lines", [["09:00", "Class"], ["Class", "09:00"]])

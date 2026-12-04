@@ -95,6 +95,75 @@ def test_official_calendar_vacation_and_manual_override() -> None:
     assert samples(short, routines=rules)[0].timing.event.end == instant("2027-04-30T18:00")
 
 
+def test_vacation_range_suppresses_work_including_saturday_but_keeps_personal_time() -> None:
+    friday, saturday = date(2027, 2, 19), date(2027, 2, 20)
+    window = Span(local_at(friday), local_at(date(2027, 2, 21)))
+    routines = (
+        Routine("work", A, frozenset(range(5)), time(11), time(18), mode="work"),
+        Routine("transfer", A, frozenset(), time(11), time(18), mode="transfer"),
+        Routine("personal", B, frozenset({4, 5}), time(18), time(19)),
+        Routine("optional", B, frozenset({4, 5}), time(9), time(10), skip_vacation=True),
+    )
+    appointment_category = CategorySpec("#FFFFFF", duration=60, before=30, after=45)
+    appointment = Event(
+        appointment_category,
+        event_timing(
+            appointment_category,
+            instant("2027-02-19T13:00"),
+        ),
+        "appointment",
+    )
+    result = samples(
+        window, routines=routines, events=(appointment,), vacations=(friday, saturday),
+        work={friday: "working", saturday: "transferred"},
+    )
+    assert [(event.ref, event.timing.event.start) for event in result] == [
+        ("appointment", instant("2027-02-19T13:00")),
+        ("r:personal:2027-02-19", instant("2027-02-19T18:00")),
+        ("r:personal:2027-02-20", instant("2027-02-20T18:00")),
+    ]
+    assert result[0].timing.busy == Span(
+        instant("2027-02-19T12:30"), instant("2027-02-19T14:45"),
+    )
+
+
+@pytest.mark.parametrize("manual", (False, True))
+def test_vacation_filters_imported_overrides_on_replacement_day_but_respects_owner(manual) -> None:
+    friday, saturday = date(2027, 2, 19), date(2027, 2, 20)
+    window = Span(local_at(friday), local_at(date(2027, 2, 23)))
+    routines = (
+        Routine("work", A, frozenset(range(5)), time(11), time(18), mode="work"),
+        Routine("transfer", A, frozenset(), time(11), time(18), mode="transfer"),
+        Routine("personal", B, frozenset({4, 5}), time(18), time(19)),
+        Routine("optional", B, frozenset({4}), time(9), time(10), skip_vacation=True),
+    )
+    overrides = (
+        OccurrenceOverride("work", date(2027, 2, 18), manual, event_timing(
+            A, local_at(friday, time(11)), end=local_at(friday, time(18)),
+        )),
+        OccurrenceOverride("transfer", saturday, manual, event_timing(
+            A, local_at(saturday, time(11)), end=local_at(saturday, time(18)),
+        )),
+        OccurrenceOverride("personal", friday, manual, event_timing(
+            B, local_at(friday, time(19)), end=local_at(friday, time(20)),
+        )),
+        OccurrenceOverride("optional", friday, manual, event_timing(
+            B, local_at(friday, time(9)), end=local_at(friday, time(10)),
+        )),
+        OccurrenceOverride("work", friday, manual, event_timing(
+            A, instant("2027-02-21T11:00"), end=instant("2027-02-21T18:00"),
+        )),
+    )
+    result = samples(
+        window, routines=routines, overrides=overrides, vacations=(friday, saturday),
+    )
+    assert {event.ref for event in result} == {
+        "r:personal:2027-02-19", "r:personal:2027-02-20", "r:work:2027-02-19",
+    } | ({
+        "r:work:2027-02-18", "r:transfer:2027-02-20", "r:optional:2027-02-19",
+    } if manual else set())
+
+
 def test_appointment_timing_defaults_and_explicit_values() -> None:
     category = CategorySpec("#FFFFFF", duration=75, before=35, after=45)
     start = instant("2027-01-11T16:20")

@@ -175,13 +175,18 @@ def build_dispatcher(
         controls.extend(mini_buttons() or [InlineKeyboardButton(text="Mini App", callback_data="menu:mini")])
         return controls
 
-    async def show_review(message: Message, section: str = "ready", current: int | None = None, direction: int = 1):
+    async def show_review(message: Message, section: str | None = None, current: int | None = None, direction: int = 1):
         if planner_reviews is None:
             await send(message, "Проверка расписания временно недоступна.")
             return
-        card = await asyncio.to_thread(planner_reviews.browse, section, current, direction, now=clock())
+        card = None
+        for selected in (section,) if section is not None else ("ready", "clarify", "import"):
+            card = await asyncio.to_thread(planner_reviews.browse, selected, current, direction, now=clock())
+            if card is not None:
+                break
         if card is None:
-            await send(message, "В этом разделе нет записей.", review_sections())
+            await send(message, "В этом разделе нет записей." if section is not None else
+                       "Нет ожидающих предложений.", review_sections())
         else:
             await review_card(message, card)
 
@@ -514,7 +519,7 @@ def build_dispatcher(
                 elif match[1] == "photo" and card.can_preview:
                     await photo(message, card.id, card.key)
                 elif match[1] == "next":
-                    await show_review(message, "ready", card.id if card.section == "ready" else None)
+                    await show_review(message, card.section, card.id)
                 else:
                     await review_card(message, card)
             except (OwnerError, ValueError):

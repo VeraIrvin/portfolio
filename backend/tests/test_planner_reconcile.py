@@ -553,7 +553,12 @@ def test_ocr_partial_and_unknown_output_is_private_and_not_approvable(planner):
         persisted += "".join(connection.scalars(select(cache.c.candidates)))
         assert all(row.kind == "review" for row in rows)
         assert "Private synthetic secret" not in persisted
-        assert all("start" not in json.loads(row.proposal) for row in rows)
+        proposals = {value["reason"]: value for row in rows if (value := json.loads(row.proposal))}
+        assert "start" not in proposals["ocr_partial"]
+        unresolved = proposals["unknown_or_ambiguous_category"]
+        assert datetime.fromisoformat(unresolved["start"]).hour == 14
+        assert unresolved["time_source"] == "ocr"
+        assert not {"end", "title", "category_key"} & unresolved.keys()
         assert connection.execute(select(events)).first() is None
     assert "Private synthetic secret" not in list_pending(database)
     for row in rows:

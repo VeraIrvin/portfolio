@@ -261,7 +261,7 @@ def test_stable_drive_version_is_the_only_one_reconciled(worker):
             notices.c.key.like("sync-accepted:%"))) == 1
 
 
-def test_new_ready_proposals_emit_one_notice_but_incomplete_and_repeated_drafts_do_not(worker):
+def test_each_actionable_review_is_notified_once_and_blank_cells_are_not(worker):
     with worker.engine.begin() as connection:
         connection.execute(insert(Category.__table__).values(
             slug="synthetic", name="Synthetic", public_color="#123456", blocking=True,
@@ -280,6 +280,8 @@ def test_new_ready_proposals_emit_one_notice_but_incomplete_and_repeated_drafts_
              "spans": [{"text": "10:30 Synthetic", "bbox": [10, 30, 140, 40], "visible": True}],
              "graphics": [{"kind": "fill-image", "bbox": [150, 30, 164, 44],
                            "fingerprint": "synthetic-decoration"}]},
+            {"date": "2027-01-05", "bbox": [0, 0, 200, 200], "spans": [],
+             "ocr": {"status": "uncertain"}},
         ]
         return {"cells": cells, "months": [], "page_count": 1}
 
@@ -288,11 +290,16 @@ def test_new_ready_proposals_emit_one_notice_but_incomplete_and_repeated_drafts_
     request_reprocess(worker.config.database)
     assert worker.run_once(today=TODAY) == "reprocessed"
     with worker.engine.connect() as connection:
-        rows = connection.execute(select(pending.c.id, pending.c.kind)).all()
-        ready = sorted(row.id for row in rows if row.kind == "ocr_add")
-        assert len(ready) == 2 and len(rows) == 3
-        key, = connection.scalars(select(notices.c.key).where(notices.c.key.like("planner-review:%")))
-        assert key == f"planner-review:{ready[0]}:{ready[1]}"
+        actionable = list(connection.scalars(select(pending.c.id).where(
+            pending.c.kind == "ocr_add",
+        )))
+        note, = connection.scalars(select(pending.c.id).where(
+            func.json_extract(pending.c.proposal, "$.reason") == "unresolved_native_note",
+        ))
+        assert len(actionable) == 2
+        assert set(connection.scalars(select(notices.c.key).where(
+            notices.c.key.like("planner-review:%"),
+        ))) == {f"planner-review:{item}:{item}" for item in [*actionable, note]}
         start = connection.scalar(select(events.c.event_start))
         assert start == datetime(2027, 1, 4, 7, 30)
 
