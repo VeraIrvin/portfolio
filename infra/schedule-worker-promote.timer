@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch the restricted Schedule Goodnotes release slot
+
+[Timer]
+OnBootSec=35s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

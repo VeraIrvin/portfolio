@@ -1,0 +1,14 @@
+[Unit]
+Description=Verify and promote signed Schedule Goodnotes worker releases
+After=network-online.target schedule-drive.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/schedule/runtime/ops/worker-auto/consume-worker-release.py
+TimeoutStartSec=5min
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
