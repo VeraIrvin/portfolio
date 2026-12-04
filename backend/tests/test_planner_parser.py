@@ -69,6 +69,20 @@ def test_structural_near_matches_never_produce_cells(tmp_path, problem):
     assert result["months"][0]["status"] == "pending"
 
 
+def test_event_on_printed_date_baseline_does_not_invalidate_month(tmp_path):
+    def build(document):
+        page = _month(document)
+        # The PDF groups this separate span and the date into the same text line.
+        page.insert_text((493.2, 81), "09:00", fontname="hebo", fontsize=8)
+
+    result = _analyze(_save(tmp_path, build))
+    assert result["months"][0]["status"] == "matched"
+    first, *rest = result["cells"]
+    assert first["date"] == "2027-01-01"
+    assert any("09:00" in span["text"] for span in first["spans"])
+    assert rest[-1]["date"] == "2027-01-31"
+
+
 def test_duplicate_month_does_not_block_an_independent_verified_month(tmp_path):
     def build(document):
         _month(document)

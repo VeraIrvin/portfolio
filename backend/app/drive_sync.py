@@ -34,7 +34,7 @@ from app.planner_ocr import runtime_signature
 
 MAX_RESULT_BYTES = 8 * 1024 * 1024
 POLL_SECONDS = 60
-RECOGNITION_VERSION = 2
+RECOGNITION_VERSION = 3
 MAX_OCR_REUSE_BYTES = 512 * 1024
 OCR_ENV = (
     "SCHEDULE_PLANNER_OCR", "SCHEDULE_PLANNER_TESSERACT",
@@ -543,7 +543,10 @@ class SyncWorker:
                        payload=payload, reprocess=reprocess)
             if changed:
                 return "accepted"
-            if reprocess or (accepted and accepted.get("ocr_signature") != ocr_signature):
+            if reprocess or (accepted and (
+                accepted.get("recognition_version") != RECOGNITION_VERSION
+                or accepted.get("ocr_signature") != ocr_signature
+            )):
                 return "reprocessed"
             return "unchanged"
         raise SyncFailure("unstable_revision")

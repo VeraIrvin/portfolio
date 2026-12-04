@@ -16,6 +16,7 @@ from app.calendar_store import events
 from app.db import Category
 from app.drive_store import snapshots
 from app.drive_sync import (
+    RECOGNITION_VERSION,
     Rclone,
     SyncConfig,
     SyncFailure,
@@ -105,6 +106,17 @@ def test_unchanged_and_identical_replacement_do_not_download_or_reparse(worker):
     assert worker.transport.downloads == worker.parser.calls == 1
     assert count_snapshots(worker) == 1
     assert worker._read()["accepted"]["fingerprint"]["id"] == "replacement-id"
+
+
+def test_new_recognition_version_reprocesses_cached_pdf_without_download(worker, monkeypatch):
+    with monkeypatch.context() as previous:
+        previous.setattr("app.drive_sync.RECOGNITION_VERSION", RECOGNITION_VERSION - 1)
+        assert worker.run_once(today=TODAY) == "accepted"
+    assert worker.run_once(today=TODAY) == "reprocessed"
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert worker.transport.downloads == 1
+    assert worker.parser.calls == 2
+    assert count_snapshots(worker) == 1
 
 
 def test_existing_matching_destination_bootstraps_without_download(worker):

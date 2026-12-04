@@ -99,13 +99,14 @@ def _dates_match(page, year, month, columns, ys):
                               columns[-1][1], ys[row] + 15)
         blocks = page.get_text("dict", clip=corner,
                                flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
-        lines = [line for block in blocks for line in block.get("lines", [])]
+        # A nearby event can share a PDF text line with the printed date.
+        spans = [span for block in blocks for line in block.get("lines", []) for span in line["spans"]]
         for col, (left, right) in enumerate(columns):
             day = row * 7 + col - first_weekday + 1
             labels = []
-            for line in lines:
-                if left + 1 <= line["bbox"][0] <= left + 6 and line["bbox"][1] <= ys[row] + 5:
-                    labels.append("".join(span["text"] for span in line["spans"]).strip())
+            for span in spans:
+                if left + 1 <= span["bbox"][0] <= left + 6 and span["bbox"][1] <= ys[row] + 5:
+                    labels.append(span["text"].strip())
             expected = str(day) if 1 <= day <= days else ""
             if "".join(labels) != expected:
                 return False
