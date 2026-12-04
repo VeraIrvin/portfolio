@@ -96,3 +96,49 @@ No hosted CI or production run, deployment, Telegram/Drive network call, or prod
 - **OPS-02:** Ruff, shell syntax, actionlint, Docker Compose config, the native worker artifact startup, and 167 targeted pytest tests passed (one opt-in test skipped). Simulated activation covered concurrent and interrupted runs, an unhealthy release returning to the approved image, and a schema change or uncertain migration timeout that kept activation stopped without an automatic database restore. The CI promotion code was exercised locally with synthetic GitHub metadata and rejected red CI, PR/fork, wrong branch/revision, old attempt and expired artifact. Pinned SSH command configuration was verified with a stub, not a connection.
 - **OPS-03 and PRIV-01–02:** Disposable real Caddy validated/reloaded only a localhost sandbox, preserved the existing-site baseline and checked canonical `/schedule`, both sets of assets, paused/published public responses and owner API denial. A deliberately broken `/schedulefoo` route failed the smoke. TypeScript, Vite, 12 Vitest and 13 Chromium Playwright cases passed. `make privacy`, redacted Gitleaks and the offline backend lock check passed.
 - [Activation and recovery](DEPLOYMENT.md), [privacy and security](SECURITY.md) and [owner runbook](RUNBOOK.md) describe operational limits. Still pending explicit approval: hosted GitHub CI/delivery on the protected branch, the actual VPS/Caddy and existing-site smoke, real Telegram and Drive import/notification, and a restore drill on the target host. No production connection, deployment, live request or push was made. Local backups do not cover VPS loss.
+
+## First public cutover
+
+- The exact successful GitHub CI image at `4892dae` was transferred through a dedicated non-root SSH identity with a forced upload command. Tests rejected a shell, port forwarding, the wrong digest and a second queued archive. Automated GitHub-to-VPS delivery remains disabled.
+- The original hosting archive stayed outside version control. The migrated public tree contains the 592 files that matched the existing public site byte-for-byte; archive-only files were not published. Permanent non-root Schedule and static website containers run behind the existing Traefik file provider. No existing route file, unrelated service or proxy process was replaced or restarted.
+- The owner changed only the apex and `www` web DNS records. All four authoritative nameservers agreed; mail, wildcard, other subdomains and nameserver records were unchanged. The original host still returned its original homepage when checked directly. Old recursive DNS answers were still cached during the immediate check.
+- Trust-validated production HTTPS passed for both hostnames, including original HTML checksums, canonical `/schedule`, assets, the neutral paused calendar, owner API denial, and negative routing for `/schedulefoo` and internal paths. Mobile Chromium loaded the migrated site and Schedule over trusted HTTPS without contacting Telegram.
+- Availability remains paused. Live Telegram, Drive import, and the production restore drill are separate operations and were not enabled or verified in this cutover.
+
+## Production Goodnotes
+
+- The original `drive.readonly` OAuth configuration and cached planner were left untouched. The non-login host identity uses an isolated private copy of only the configured Drive remote. Web containers cannot read its OAuth file. No new credentials, OAuth approval or paid API required.
+- Schedule CI passed for `1d252d5`. Development fetched the native worker artifact directly using GitHub CLI and delivered it over the restricted SSH receiver. No manual browser download or transfer through the owner's computer. The separate automatic push-to-VPS workflow is still disabled because its protected environment is not configured.
+- The production worker accepted the first version without re-downloading the matching PDF; the next unchanged poll retained one private snapshot and one durable import notice. The worker and daily SQLite backup timer are active. A protected backup was restored and checked in an isolated database.
+- The public calendar remained paused and the owner API rejected an unauthenticated request over HTTPS. Telegram and Mini App remain disabled; no bot credentials were deployed.
+
+## Public calendar
+
+- After owner approval, public availability was enabled. The production API returned only bounded Moscow-time `Busy` intervals with their public colors. Public responses were verified as `no-store` and `noindex`; the owner API returned `401` without authentication.
+- Mobile Chromium loaded the public page over HTTPS and displayed the `Busy` intervals. Goodnotes sync and the backup timer remained active. Telegram and Mini App remained disabled.
+
+## Telegram and Mini App on production
+
+- The VPS reached Telegram Bot API over a dedicated SSH stream via the German server. The key can connect only to that Telegram endpoint and only from the production VPS. Telegram TLS is verified end to end; the relay does not receive a readable bot token and opens no public port.
+- Verified the production Mini App shell over HTTPS, anonymous and forged owner API denial (`401`), and the unchanged public projection (`Busy` only). Mobile Chromium outside Telegram displayed the owner-chat launch requirement without loading private data. The owner then opened the private calendar via `/mini` in the real Telegram desktop client.
+
+## Goodnotes month extraction — development
+
+- Fixed a case where an entry next to a printed date shared the same PDF text line and caused the entire month to be rejected. Upgraded workers reprocess a previously accepted local PDF once without downloading it again.
+- Verified extraction of all date cells on a private local month without retaining document content in logs. Unrecognized graphics and incomplete entries remain in manual review rather than being added by guesswork. Production was not changed.
+
+## Automatic Goodnotes worker delivery
+
+- Installed the development sender timer and the VPS signature-verification timer. The sender delivered the exact green worker artifact for the month extraction fix through the restricted upload key. The upload receipt confirms delivery, not activation; private import and activation status remain on the VPS.
+- Verified 105 scoped tests covering release selection, signature and archive rejection, replay prevention, and worker rollback. Also verified the real CI artifact through both signature stages in a local sandbox. This channel does not deploy web or Telegram changes.
+
+## Goodnotes text beside unrecognized graphics
+
+- Readable, timed entries next to unknown graphics now become owner-review proposals when the category and its timing rules are known. Incomplete entries retain safe context without becoming approvable. Superseded proposals cannot be applied, and a pending proposal does not affect public availability.
+- Verified the private local PDF using aggregate counts only, and confirmed with synthetic data that the deployed Telegram listing and Mini App approval API can consume the new worker proposals without a web or bot redeploy.
+
+## Telegram review and full automatic activation
+
+- The existing bot was updated to `be7d490` through the signed production timer, with no change to the token or Telegram transport. CI passed and the deployed owner menu registered `/menu`, `/pending`, and `/mini`. Public calendar and Mini App returned `200`, and the unauthenticated owner API returned `401`.
+- The development timer now delivers both signed artifacts from the same successful CI run. The VPS verifies the package and stages the candidate migration privately before activating Schedule. 158 focused tests passed, including a failed Telegram check restoring the previous image and worker without restoring live SQLite.
+- The new worker started, but direct verification after cutover still showed an existing Drive transport error. Previously accepted data remained in place; a fresh Drive import was not verified.
