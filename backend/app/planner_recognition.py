@@ -65,15 +65,23 @@ def _clock(value):
     hour, _, minute = value.partition(":")
     return time(int(hour), int(minute or 0))
 
-def _entry_lines(lines):
-    """Pair a lone clock only with its immediately adjacent label."""
+def _entry_lines(lines, aliases=()):
+    """Pair a lone clock with a label; review may join an exact wrapped alias."""
     entries = []
     index = 0
     while index < len(lines):
         text = lines[index]
         if _TIMES.fullmatch(text.strip()) and index + 1 < len(lines) and not _TIMES.search(lines[index + 1]):
-            index += 1
-            text += " " + lines[index]
+            label = index + 1
+            wrapped = label + 1
+            if (aliases and wrapped < len(lines) and not _TIMES.search(lines[wrapped])
+                    and _normal(lines[label]) not in aliases
+                    and _normal(" ".join(lines[label:wrapped + 1])) in aliases):
+                text += " " + " ".join(lines[label:wrapped + 1])
+                index = wrapped
+            else:
+                text += " " + lines[label]
+                index = label
         elif not _TIMES.search(text) and index + 1 < len(lines) and _TIMES.fullmatch(lines[index + 1].strip()):
             index += 1
             text += " " + lines[index]
@@ -182,21 +190,22 @@ def recognize(cell: dict, categories: Iterable) -> list[Candidate]:
     """Preserve native evidence and its safety vetoes; OCR is review-only."""
     catalog = list(categories)
     native = _recognize_native(cell, catalog)
-    if any(item.status in ("recognized", "marker", "vacation") or
-           item.reason in ("unsafe_text", "unsupported_instruction", "travel_or_vacation")
+    if any(item.status in ("recognized", "marker", "vacation")
+           or item.reason in ("unsafe_text", "unsupported_instruction", "travel_or_vacation", "native_review_complete")
            for item in native):
         return native
     if cell.get("ocr") is not None:
         if any(_INSTRUCTIONS.search(text) or _SPECIAL.search(text)
                for text in map(_join_fragments, _lines(cell))):
             return native
-        return _recognize_ocr(cell, catalog)
+        ocr = _recognize_ocr(cell, catalog)
+        if any(item.reason == "ocr_complete" for item in ocr) or not any(item.category_key for item in native):
+            return ocr
     return native
 
 
-def _recognize_native(cell: dict, categories: Iterable) -> list[Candidate]:
+def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
     """Recognize visible native evidence using deterministic catalog policy."""
-    catalog = list(categories)
     labels = {}
     for category in catalog:
         config = _get(category, "evidence", {}) or {}
@@ -206,8 +215,8 @@ def _recognize_native(cell: dict, categories: Iterable) -> list[Candidate]:
             labels.setdefault(alias, []).append(category)
     identity = _fingerprint(cell)
 
-    def pending(reason, evidence=identity):
-        return Candidate(status="pending", reason=reason, evidence_fingerprint=evidence)
+    def pending(reason, evidence=identity, **details):
+        return Candidate(status="pending", reason=reason, evidence_fingerprint=evidence, **details)
 
     rows = _lines(cell)
     graphics = cell.get("graphics", [])
@@ -216,17 +225,21 @@ def _recognize_native(cell: dict, categories: Iterable) -> list[Candidate]:
     if any(s.get("visible") is not True or s.get("struck", False)
            for row in rows for s in row):
         return [pending("unsafe_text")]
-    # Any unapproved mark could be a cancellation, an occluder, or another event.
+    # Unapproved marks prevent automatic application, not review of unambiguous text.
+    review_only = False
     sticker_categories = []
     for graphic in graphics:
         matches = [category for category in catalog
                    if graphic.get("kind") != "annotation" and graphic.get("fingerprint")
                    in (_get(category, "evidence", {}) or {}).get("sticker_fingerprints", [])]
-        if len(matches) != 1:
-            return [pending("unknown_graphics")]
-        sticker_categories.append(matches[0])
+        if len(matches) == 1:
+            sticker_categories.append(matches[0])
+        else:
+            review_only = True
     lines = [_join_fragments(row) for row in rows]
-    entries = _entry_lines(lines)
+    if review_only and any(_INSTRUCTIONS.search(line) for line in lines):
+        return [pending("unsupported_instruction")]
+    entries = _entry_lines(lines, aliases=labels if review_only else ())
     results = []
     for position, text in enumerate(entries):
         evidence = _fingerprint([identity, position, text])
@@ -234,6 +247,9 @@ def _recognize_native(cell: dict, categories: Iterable) -> list[Candidate]:
             results.append(pending("unsupported_instruction", evidence))
             continue
         if _normal(text) in _VACATION_MARKERS:
+            if review_only:
+                results.append(pending("travel_or_vacation", evidence))
+                continue
             results.append(Candidate(status="vacation", reason="vacation_marker", evidence_fingerprint=evidence))
             continue
         if _SPECIAL.search(text):
@@ -242,9 +258,13 @@ def _recognize_native(cell: dict, categories: Iterable) -> list[Candidate]:
         times = list(_TIMES.finditer(text))
         if not times:
             matching = labels.get(_normal(text), ())
-            if len(matching) == 1 and not _get(matching[0], "blocking", True) and not sticker_categories:
+            if (not review_only and len(matching) == 1 and not _get(matching[0], "blocking", True)
+                    and not sticker_categories):
                 results.append(Candidate(status="marker", category_key=_get(matching[0], "key"),
                                          reason="informational", evidence_fingerprint=evidence))
+                continue
+            if len(matching) == 1:
+                results.append(pending("missing_or_ambiguous_time", evidence, category_key=_get(matching[0], "key")))
                 continue
         if len(times) != 1:
             results.append(pending("missing_or_ambiguous_time", evidence))
@@ -252,7 +272,7 @@ def _recognize_native(cell: dict, categories: Iterable) -> list[Candidate]:
         match = times[0]
         label = _normal(text[:match.start()] + " " + text[match.end():])
         matches = labels.get(label, ())
-        if not label and len(entries) == 1 and len(sticker_categories) == 1:
+        if not review_only and not label and len(entries) == 1 and len(sticker_categories) == 1:
             matches = sticker_categories
         if len(matches) != 1:
             results.append(pending("unknown_or_ambiguous_category", evidence))
@@ -269,12 +289,12 @@ def _recognize_native(cell: dict, categories: Iterable) -> list[Candidate]:
         elif isinstance(duration, int) and not isinstance(duration, bool) and duration > 0:
             end = start + timedelta(minutes=duration)
         else:
-            results.append(pending("missing_duration", evidence))
+            results.append(pending("missing_duration", evidence, category_key=_get(category, "key"), start=start))
             continue
         before, after = _get(category, "before", 0), _get(category, "after", 0)
         if before is None or after is None:
             if _get(category, "blocking", True):
-                results.append(pending("missing_travel_buffer", evidence))
+                results.append(pending("missing_travel_buffer", evidence, category_key=_get(category, "key"), start=start))
                 continue
             before, after = before or 0, after or 0
         if (duration <= 0 or end.date() != start.date()
@@ -282,12 +302,15 @@ def _recognize_native(cell: dict, categories: Iterable) -> list[Candidate]:
                 or before < 0 or after < 0):
             results.append(pending("unsupported_timing", evidence))
             continue
-        results.append(Candidate(status="recognized", category_key=_get(category, "key"),
+        results.append(Candidate(status="pending" if review_only else "recognized", category_key=_get(category, "key"),
                                  start=start, end=end, duration_minutes=duration,
                                  buffer_before_minutes=before, buffer_after_minutes=after,
-                                 blocking=_get(category, "blocking", True), reason="catalog_match",
+                                 blocking=_get(category, "blocking", True),
+                                 reason="native_review_complete" if review_only else "catalog_match",
                                  evidence_fingerprint=evidence))
-    if not entries and len(sticker_categories) == 1:
+    if review_only and not entries:
+        results.append(pending("unknown_graphics"))
+    elif not entries and len(sticker_categories) == 1:
         category = sticker_categories[0]
         results.append(Candidate(status="marker", category_key=_get(category, "key"),
                                  blocking=_get(category, "blocking", True), reason="missing_time",

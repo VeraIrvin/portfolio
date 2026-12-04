@@ -2,13 +2,17 @@
 
 import hashlib
 import json
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import delete, insert, select, update
 
 from app.calendar_admin import InitialCalendar, initialize
-from app.calendar_store import events, exceptions, vacations
+from app.calendar_api import calendar_router
+from app.calendar_store import calendar_settings, events, exceptions, vacations
+from app.config import Settings
 from app.db import Category, create_db_engine
 from app.migration import upgrade_database
 from app.owner_service import OwnerService, aliases
@@ -351,6 +355,56 @@ def test_cell_diff_limits_recognition_to_changes_and_neighbors(planner, monkeypa
     days[2] = cell("2026-02-04")
     assert run(engine, *days, version="v2")["added"] == 1
     assert scanned == ["2026-02-03", "2026-02-04", "2026-02-05"]
+
+
+def test_native_text_next_to_graphics_needs_owner_approval_before_public_busy(planner, monkeypatch):
+    database, engine = planner
+    with engine.begin() as connection:
+        connection.execute(update(calendar_settings).values(published=True))
+    monkeypatch.setattr("app.calendar_api.utc_now", lambda: datetime(2026, 2, 1, tzinfo=UTC))
+    app = FastAPI()
+    app.include_router(calendar_router(Settings(database, database.parent), engine, load_work_calendar()))
+    value = cell(text="Synthetic 12:00")
+    value["graphics"] = [{"kind": "fill-image", "fingerprint": "synthetic-unapproved"}]
+    with TestClient(app) as client:
+        route = "/schedule/api/public/calendar"
+        baseline = client.get(route).json()["busy"]
+        report = run(engine, value)
+        assert report["added"] == 0 and report["pending"] == report["new_pending"] == 1
+        assert client.get(route).json()["busy"] == baseline
+        with engine.connect() as connection:
+            proposal = connection.execute(select(pending)).one()
+            assert connection.execute(select(events)).first() is None
+        assert "Synthetic" in list_pending(database) and "12:00" in list_pending(database)
+        resolve_pending(database, proposal.id, "approve")
+        public = client.get(route)
+        added, = [item for item in public.json()["busy"] if item not in baseline]
+        assert added["label"] == "Busy" and added["start"].startswith("2026-02-02T11:50")
+        assert "Synthetic" not in public.text
+        assert run(engine, value)["pending"] == 0
+
+
+def test_incomplete_native_review_is_replaced_when_owner_supplies_duration(planner):
+    database, engine = planner
+    with engine.begin() as connection:
+        connection.execute(update(Category).where(Category.slug == "sample").values(duration=None))
+    value = cell()
+    value["graphics"] = [{"kind": "fill-image", "fingerprint": "synthetic-unapproved"}]
+    run(engine, value)
+    with engine.begin() as connection:
+        first = connection.execute(select(pending)).one()
+        assert first.kind == "review"
+        assert json.loads(first.proposal)["start"].startswith("2026-02-02T12:00")
+        connection.execute(update(Category).where(Category.slug == "sample").values(duration=45))
+    assert "длительность" in list_pending(database)
+    with pytest.raises(OwnerError):
+        resolve_pending(database, first.id, "approve")
+    assert run(engine, value, version="v2")["pending"] == 1
+    with engine.connect() as connection:
+        assert connection.scalar(select(pending.c.state).where(pending.c.id == first.id)) == "superseded"
+        current = connection.execute(select(pending).where(pending.c.state == "pending")).one()
+        assert json.loads(current.proposal)["end"].startswith("2026-02-02T12:45")
+    resolve_pending(database, current.id, "approve")
 
 
 def ocr_cell(lines=None, status="read"):

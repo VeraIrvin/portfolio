@@ -55,7 +55,8 @@ def test_geometry_fragments_multiline_and_multiple_events():
 def test_ambiguous_and_policy_entries_stay_pending(text, reason):
     result, = recognize(cell(text), CATALOG)
     assert result.status == "pending" and result.reason == reason
-    assert result.start is result.end is result.category_key is None
+    assert result.start is result.end is None
+    assert result.category_key == ("lesson" if text == "Class" else None)
 
 
 @pytest.mark.parametrize("changes", [{"visible": False}, {"struck": True}, {"visible": None}])
@@ -65,13 +66,39 @@ def test_unsafe_text_never_recognized(changes):
     assert recognize(value, CATALOG)[0].reason == "unsafe_text"
 
 
-def test_legacy_evidence_and_unknown_marks_fail_closed():
+def test_legacy_evidence_and_unreadable_graphics_stay_non_approvable():
     value = cell("09:00 Class")
     del value["spans"][0]["visible"]
-    assert recognize(value, CATALOG)[0].status == "pending"
-    value = cell("09:00 Class")
+    result, = recognize(value, CATALOG)
+    assert result.status == "pending" and result.start is None
+    value = cell()
     value["graphics"] = [{"kind": "stroke-path", "fingerprint": "unknown"}]
-    assert recognize(value, CATALOG)[0].reason == "unknown_graphics"
+    result, = recognize(value, CATALOG)
+    assert result.reason == "unknown_graphics" and result.start is None
+
+
+@pytest.mark.parametrize("lines", [["09:00 Studio Visit"], ["09:00", "Studio", "Visit"]])
+def test_real_text_with_unknown_graphics_is_reviewable_not_auto_publishable(lines):
+    value = cell(*lines)
+    value["graphics"] = [{"kind": "fill-image", "fingerprint": "unknown"}]
+    result, = recognize(value, [dict(CATALOG[0], aliases=["Studio Visit"])])
+    assert result.status == "pending" and result.reason == "native_review_complete"
+    assert (result.start, result.end) == (datetime(2027, 1, 1, 9), datetime(2027, 1, 1, 9, 45))
+
+
+def test_unknown_graphics_do_not_turn_a_cancelled_event_into_an_approval():
+    value = cell("09:00 Class", "cancel Class")
+    value["graphics"] = [{"kind": "stroke-path", "fingerprint": "unknown"}]
+    result, = recognize(value, CATALOG)
+    assert result.reason == "unsupported_instruction" and result.start is None
+
+
+def test_ocr_can_complete_known_native_text_without_a_clock():
+    value = cell("Class")
+    value["ocr"] = sanitize_ocr(["09:00 Class"])
+    result, = recognize(value, CATALOG)
+    assert result.status == "pending" and result.reason == "ocr_complete"
+    assert result.start == datetime(2027, 1, 1, 9)
 
 
 def test_local_sticker_approval_needs_explicit_time_and_exact_evidence():

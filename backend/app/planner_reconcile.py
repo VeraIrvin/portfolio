@@ -279,7 +279,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
     if lessons - categories.keys():
         raise OwnerError("Проверьте категории переноса занятий в настройках планера.")
     proposals, clear_days, marked_days = {}, {}, set()
-    unresolved_evidence = set()
+    regular_categories = None
     active_reviews = set()
 
     def queue_review(kind, proposal):
@@ -287,30 +287,11 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
         return _queue(connection, source, kind, proposal)
 
     for review in _layout_reviews(payload):
-        unresolved_evidence.add(review["evidence"])
         report["pending"] += queue_review("review", review)
     for cell, candidates in recognize_changed_cells(connection, payload, source, catalog):
         if not candidates:
             clear_days[cell["date"]] = cell.get("render_fingerprint") or _hash(cell)
         for candidate in candidates:
-            if candidate.origin == "ocr":
-                unresolved_evidence.add(candidate.evidence_fingerprint)
-                review = dict(date=cell["date"], reason=candidate.reason,
-                              evidence=candidate.evidence_fingerprint)
-                if candidate.reason == "ocr_complete":
-                    category = categories[candidate.category_key]
-                    review.update(category_id=category.id, category_key=category.slug,
-                        title=category.name, start=candidate.start.replace(tzinfo=MOSCOW).isoformat(),
-                        end=candidate.end.replace(tzinfo=MOSCOW).isoformat(),
-                        before=candidate.buffer_before_minutes, after=candidate.buffer_after_minutes,
-                        defaults=_defaults(next(item for item in catalog if item["key"] == category.slug)))
-                    kind = "ocr_add"
-                else:
-                    kind = "review"
-                    if candidate.category_key:
-                        review["title"] = categories[candidate.category_key].name
-                report["pending"] += queue_review(kind, review)
-                continue
             if candidate.status == "vacation":
                 marked_days.add(cell["date"])
                 continue
@@ -321,10 +302,27 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
             ):
                 continue
             if candidate.status != "recognized":
-                unresolved_evidence.add(candidate.evidence_fingerprint)
-                report["pending"] += queue_review("review", {
-                    "date": cell["date"], "reason": candidate.reason,
-                    "evidence": candidate.evidence_fingerprint})
+                review = dict(date=cell["date"], reason=candidate.reason, evidence=candidate.evidence_fingerprint)
+                kind = "review"
+                if candidate.start is not None:
+                    review["start"] = candidate.start.replace(tzinfo=MOSCOW).isoformat()
+                if candidate.category_key:
+                    category = categories[candidate.category_key]
+                    review["title"] = category.name
+                    if candidate.reason == "native_review_complete":
+                        if regular_categories is None:
+                            regular_categories = set(connection.scalars(select(routines.c.category_id).distinct()))
+                        if category.id in regular_categories:
+                            review["reason"] = "regular_requires_edit"
+                    if review["reason"] in ("ocr_complete", "native_review_complete"):
+                        defaults = next(item for item in catalog if item["key"] == category.slug)
+                        review.update(category_id=category.id, category_key=category.slug,
+                            end=candidate.end.replace(tzinfo=MOSCOW).isoformat(),
+                            before=candidate.buffer_before_minutes, after=candidate.buffer_after_minutes,
+                            defaults=_defaults(defaults))
+                        # Preserve the approval contract used by the already deployed bot and Mini App.
+                        kind = "ocr_add"
+                report["pending"] += queue_review(kind, review)
                 continue
             category = categories[candidate.category_key]
             proposal = dict(category_id=category.id, category_key=category.slug,
@@ -363,7 +361,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
         pending.c.source == source, pending.c.state == "pending", pending.c.kind.in_(("review", "ocr_add")),
     )).all():
         proposal = json.loads(row.proposal)
-        if "evidence" in proposal and proposal["evidence"] not in unresolved_evidence:
+        if "evidence" in proposal and row.key not in active_reviews:
             connection.execute(update(pending).where(pending.c.id == row.id).values(state="superseded"))
     previous = connection.execute(select(objects).where(objects.c.source == source)).all()
     _reconcile_vacations(connection, source, version, marked_days, clear_days, previous, report)
@@ -523,6 +521,8 @@ def list_pending(database, page: int = 0) -> str:
                           "import_add": "проверить импортированное событие и подтвердить"}
                 reasons = {
                     "ocr_complete": "проверьте распознанную категорию и время; требуется approve",
+                    "native_review_complete": "проверьте время и метку в Goodnotes; для добавления требуется approve",
+                    "regular_requires_edit": "изменение регулярного события уточните вручную",
                     "manual_import": "проверьте категорию и время; требуется approve; Drive не изменён",
                     "ocr_partial": "распознана только часть события; уточните время в планере",
                     "ocr_uncertain": "изображение требует проверки; расписание сохранено",
@@ -536,6 +536,7 @@ def list_pending(database, page: int = 0) -> str:
                     "missing_travel_buffer": "уточните время дороги в категории и повторите импорт",
                     "missing_duration": "задайте длительность категории и повторите импорт",
                     "missing_time": "для дополнительного события укажите фактическое время",
+                    "missing_or_ambiguous_time": "укажите точное время события в планере или через /add",
                     "unknown_or_ambiguous_category": "уточните категорию или псевдоним и повторите импорт",
                     "unsupported_instruction": "перенос/отмену/повторение задайте вручную",
                 }
