@@ -294,6 +294,17 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
     proposals, clear_days, marked_days = {}, {}, set()
     regular_categories = None
     active_reviews = set()
+    # A recognition-policy upgrade must not undo an explicit owner rejection.
+    # Match the original native evidence AND its category/interval, not merely a
+    # date or a category (which could suppress an unrelated later addition).
+    dismissed_native = set()
+    for row in connection.execute(select(pending.c.proposal).where(
+        pending.c.source == source, pending.c.kind == "ocr_add", pending.c.state == "dismissed",
+    )):
+        review = json.loads(row.proposal)
+        if review.get("reason") == "native_review_complete":
+            dismissed_native.add(tuple(review.get(key) for key in
+                ("evidence", "category_key", "start", "end")))
 
     def queue_review(kind, proposal):
         active_reviews.add(_pending_key(kind, None, proposal, None))
@@ -344,6 +355,9 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
                 title=category.name, start=candidate.start.replace(tzinfo=MOSCOW).isoformat(),
                 end=candidate.end.replace(tzinfo=MOSCOW).isoformat(),
                 before=candidate.buffer_before_minutes, after=candidate.buffer_after_minutes)
+            if (candidate.evidence_fingerprint, category.slug, proposal["start"],
+                    proposal["end"]) in dismissed_native:
+                continue
             proposals[_hash(proposal)] = proposal
     if review_only:
         for proposal in proposals.values():

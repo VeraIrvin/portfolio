@@ -32,6 +32,7 @@ from app.drive_sync import (
 from app.dropbox_transport import DropboxError
 from app.migration import upgrade_database
 from app.pdf_limits import pdf_max_bytes
+from app.planner_recognition import sanitize_ocr
 from app.planner_reconcile import pending, resolve_pending
 from app.sync_notices import notices
 
@@ -224,10 +225,14 @@ def test_source_changes_during_fetch_retries_instead_of_accepting_old_bytes(work
 
 
 def test_stable_drive_version_is_the_only_one_reconciled(worker):
+    decoration = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 12, 12), False)
+    decoration.clear_with(190)
+
     def pdf(text):
         with pymupdf.open() as document:
             page = _month(document)
             page.insert_text((490, 112), text, fontsize=9)
+            page.insert_image(pymupdf.Rect(556, 103, 570, 117), pixmap=decoration)
             return document.tobytes()
 
     with worker.engine.begin() as connection:
@@ -250,6 +255,8 @@ def test_stable_drive_version_is_the_only_one_reconciled(worker):
     with worker.engine.connect() as connection:
         rows = connection.execute(select(events.c.event_start)).scalars().all()
         assert [(start.date(), start.hour) for start in rows] == [(date(2027, 1, 1), 8)]
+        assert connection.scalar(select(func.count()).select_from(pending).where(
+            pending.c.kind == "ocr_add")) == 0
         assert connection.scalar(select(func.count()).select_from(notices).where(
             notices.c.key.like("sync-accepted:%"))) == 1
 
@@ -262,12 +269,17 @@ def test_new_ready_proposals_emit_one_notice_but_incomplete_and_repeated_drafts_
         ))
 
     def parse(path, **window):
-        labels = ((1, "09:00 Synthetic"), (2, "Unclear"), (3, "11:00 Synthetic"))
         cells = [
-            {"date": f"2027-01-{day:02d}", "bbox": [0, 0, 200, 200],
-             "spans": [{"text": text, "bbox": [10, 30, 140, 40], "visible": True}],
-             "graphics": [{"kind": "fill-image", "fingerprint": "synthetic-unknown"}]}
-            for day, text in labels
+            {"date": "2027-01-01", "bbox": [0, 0, 200, 200], "spans": [],
+             "ocr": sanitize_ocr(["09:00 Synthetic"])},
+            {"date": "2027-01-02", "bbox": [0, 0, 200, 200],
+             "spans": [{"text": "Unclear", "bbox": [10, 30, 140, 40], "visible": True}]},
+            {"date": "2027-01-03", "bbox": [0, 0, 200, 200], "spans": [],
+             "ocr": sanitize_ocr(["11:00 Synthetic"])},
+            {"date": "2027-01-04", "bbox": [0, 0, 200, 200],
+             "spans": [{"text": "10:30 Synthetic", "bbox": [10, 30, 140, 40], "visible": True}],
+             "graphics": [{"kind": "fill-image", "bbox": [150, 30, 164, 44],
+                           "fingerprint": "synthetic-decoration"}]},
         ]
         return {"cells": cells, "months": [], "page_count": 1}
 
@@ -281,7 +293,8 @@ def test_new_ready_proposals_emit_one_notice_but_incomplete_and_repeated_drafts_
         assert len(ready) == 2 and len(rows) == 3
         key, = connection.scalars(select(notices.c.key).where(notices.c.key.like("planner-review:%")))
         assert key == f"planner-review:{ready[0]}:{ready[1]}"
-        assert connection.execute(select(events)).first() is None
+        start = connection.scalar(select(events.c.event_start))
+        assert start == datetime(2027, 1, 4, 7, 30)
 
 
 def test_matching_verified_pdf_backfills_scoped_preview_path_without_parsing(worker):

@@ -86,6 +86,76 @@ def test_real_text_with_unknown_graphics_is_reviewable_not_auto_publishable(line
     assert (result.start, result.end) == (datetime(2027, 1, 1, 9), datetime(2027, 1, 1, 9, 45))
 
 
+@pytest.mark.parametrize("text", ["09:00 Class", "09:00-10:30 Class"])
+def test_separate_raster_does_not_veto_complete_native_entry(text):
+    value = cell(text)
+    value["graphics"] = [{"kind": "fill-image", "bbox": [160, 80, 190, 110],
+                          "fingerprint": "synthetic-decoration"}]
+    result, = recognize(value, CATALOG)
+    assert result.status == "recognized" and result.reason == "catalog_match"
+    assert result.category_key == "lesson" and result.start == datetime(2027, 1, 1, 9)
+    assert result.duration_minutes == (90 if "-" in text else 45)
+    assert (result.buffer_before_minutes, result.buffer_after_minutes) == (10, 5)
+
+
+@pytest.mark.parametrize("kind,bounds", [
+    ("fill-image", [20, 20, 40, 30]), ("fill-image", None),
+    ("stroke-path", [160, 80, 190, 110]), ("annotation", [160, 80, 190, 110]),
+])
+def test_risky_or_unlocated_marks_still_require_native_review(kind, bounds):
+    value = cell("09:00 Class")
+    value["graphics"] = [dict(kind=kind, fingerprint="synthetic-mark", bbox=bounds)]
+    result, = recognize(value, CATALOG)
+    assert result.status == "pending" and result.reason == "native_review_complete"
+
+
+@pytest.mark.parametrize("text,reason", [
+    ("Class", "missing_or_ambiguous_time"), ("09:00", "unknown_or_ambiguous_category"),
+    ("cancel Class 09:00", "unsupported_instruction"),
+])
+def test_raster_never_supplies_missing_or_unsupported_native_data(text, reason):
+    value = cell(text)
+    value["graphics"] = [{"kind": "fill-image", "bbox": [160, 80, 190, 110]}]
+    result, = recognize(value, CATALOG)
+    assert result.status == "pending" and result.reason == reason
+
+
+def test_known_conflicting_sticker_is_not_ignored_as_decoration():
+    value = cell("09:00 Class")
+    value["graphics"] = [{"kind": "fill-image", "bbox": [160, 80, 190, 110],
+                          "fingerprint": "synthetic-conflict"}]
+    catalog = [*CATALOG, dict(CATALOG[0], key="other", name="Other", aliases=[],
+                              evidence={"sticker_fingerprints": ["synthetic-conflict"]})]
+    result, = recognize(value, catalog)
+    assert result.status == "pending" and result.reason == "conflicting_evidence"
+
+
+@pytest.mark.parametrize("case", ["graphic_only", "ambiguous", "struck", "missing_duration", "missing_buffer"])
+def test_separate_raster_does_not_relax_other_recognition_safeguards(case):
+    value = cell(*([] if case == "graphic_only" else ["09:00 Class"]))
+    value["graphics"] = [{"kind": "fill-image", "bbox": [160, 80, 190, 110]}]
+    catalog = CATALOG
+    if case == "ambiguous":
+        catalog = [*CATALOG, dict(CATALOG[0], key="other")]
+    elif case == "struck":
+        value["spans"][0]["struck"] = True
+    elif case == "missing_duration":
+        catalog = [dict(CATALOG[0], duration=None)]
+    elif case == "missing_buffer":
+        catalog = [dict(CATALOG[0], before=None)]
+    result, = recognize(value, catalog)
+    assert result.status == "pending" and result.end is None
+
+
+def test_approved_raster_overlapping_text_still_requires_review():
+    value = cell("09:00 Class")
+    value["graphics"] = [{"kind": "fill-image", "bbox": [20, 20, 40, 30],
+                          "fingerprint": "synthetic-approved"}]
+    catalog = [dict(CATALOG[0], evidence={"sticker_fingerprints": ["synthetic-approved"]})]
+    result, = recognize(value, catalog)
+    assert result.status == "pending" and result.reason == "native_review_complete"
+
+
 def test_unknown_graphics_do_not_turn_a_cancelled_event_into_an_approval():
     value = cell("09:00 Class", "cancel Class")
     value["graphics"] = [{"kind": "stroke-path", "fingerprint": "unknown"}]
@@ -166,6 +236,24 @@ def test_pdf_visible_text_is_recognized(tmp_path):
     value, = parser.analyze_pdf(_save(tmp_path, build), horizon_start=date(2027, 1, 1),
                                horizon_end=date(2027, 1, 1))["cells"]
     assert recognize(value, CATALOG)[0].status == "recognized"
+
+
+@pytest.mark.parametrize("overlap,overlay", [(False, True), (True, False), (True, True)])
+def test_pdf_raster_decoration_requires_spatially_independent_text(tmp_path, overlap, overlay):
+    image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.Rect(0, 0, 8, 8), False)
+    image.clear_with(120)
+
+    def build(document):
+        page = _month(document)
+        page.insert_text((490, 110), "09:00 Class", fontsize=9)
+        bounds = (488, 98, 545, 112) if overlap else (550, 125, 560, 135)
+        page.insert_image(pymupdf.Rect(bounds), stream=image.tobytes("png"),
+                          keep_proportion=False, overlay=overlay)
+
+    value, = parser.analyze_pdf(_save(tmp_path, build), horizon_start=date(2027, 1, 1),
+                               horizon_end=date(2027, 1, 1))["cells"]
+    result, = recognize(value, CATALOG)
+    assert result.status == ("pending" if overlap else "recognized")
 
 
 @pytest.mark.skipif(not os.environ.get("PLANNER_PRIVATE_PDF"), reason="Local private fixture not configured")

@@ -357,7 +357,7 @@ def test_cell_diff_limits_recognition_to_changes_and_neighbors(planner, monkeypa
     assert scanned == ["2026-02-03", "2026-02-04", "2026-02-05"]
 
 
-def test_native_text_next_to_graphics_needs_owner_approval_before_public_busy(planner, monkeypatch):
+def test_native_text_next_to_separate_raster_automatically_publishes_busy(planner, monkeypatch):
     database, engine = planner
     with engine.begin() as connection:
         connection.execute(update(calendar_settings).values(published=True))
@@ -365,23 +365,22 @@ def test_native_text_next_to_graphics_needs_owner_approval_before_public_busy(pl
     app = FastAPI()
     app.include_router(calendar_router(Settings(database, database.parent), engine, load_work_calendar()))
     value = cell(text="Synthetic 12:00")
-    value["graphics"] = [{"kind": "fill-image", "fingerprint": "synthetic-unapproved"}]
+    value["graphics"] = [{"kind": "fill-image", "fingerprint": "synthetic-unapproved",
+                          "bbox": [10, 50, 40, 70]}]
     with TestClient(app) as client:
         route = "/schedule/api/public/calendar"
         baseline = client.get(route).json()["busy"]
         report = run(engine, value)
-        assert report["added"] == 0 and report["pending"] == report["new_pending"] == 1
-        assert client.get(route).json()["busy"] == baseline
+        assert report["added"] == 1 and report["pending"] == report["new_pending"] == 0
         with engine.connect() as connection:
-            proposal = connection.execute(select(pending)).one()
-            assert connection.execute(select(events)).first() is None
-        assert "Synthetic" in list_pending(database) and "12:00" in list_pending(database)
-        resolve_pending(database, proposal.id, "approve")
+            assert connection.execute(select(pending)).first() is None
+            assert connection.execute(select(events)).one().event_start == datetime(2026, 2, 2, 9)
         public = client.get(route)
         added, = [item for item in public.json()["busy"] if item not in baseline]
         assert added["label"] == "Busy" and added["start"].startswith("2026-02-02T11:50")
         assert "Synthetic" not in public.text
-        assert run(engine, value)["pending"] == 0
+        repeated = run(engine, value, version="v2")
+        assert repeated["added"] == repeated["updated"] == repeated["pending"] == 0
 
 
 def test_incomplete_native_review_is_replaced_when_owner_supplies_duration(planner):
@@ -389,7 +388,8 @@ def test_incomplete_native_review_is_replaced_when_owner_supplies_duration(plann
     with engine.begin() as connection:
         connection.execute(update(Category).where(Category.slug == "sample").values(duration=None))
     value = cell()
-    value["graphics"] = [{"kind": "fill-image", "fingerprint": "synthetic-unapproved"}]
+    value["graphics"] = [{"kind": "fill-image", "fingerprint": "synthetic-unapproved",
+                          "bbox": [10, 50, 40, 70]}]
     run(engine, value)
     with engine.begin() as connection:
         first = connection.execute(select(pending)).one()
@@ -399,12 +399,66 @@ def test_incomplete_native_review_is_replaced_when_owner_supplies_duration(plann
     assert "длительность" in list_pending(database)
     with pytest.raises(OwnerError):
         resolve_pending(database, first.id, "approve")
-    assert run(engine, value, version="v2")["pending"] == 1
+    result = run(engine, value, version="v2")
+    assert result["added"] == 1 and result["pending"] == 0
     with engine.connect() as connection:
         assert connection.scalar(select(pending.c.state).where(pending.c.id == first.id)) == "superseded"
-        current = connection.execute(select(pending).where(pending.c.state == "pending")).one()
-        assert json.loads(current.proposal)["end"].startswith("2026-02-02T12:45")
-    resolve_pending(database, current.id, "approve")
+        assert connection.execute(select(events)).one().event_end == datetime(2026, 2, 2, 9, 45)
+    with pytest.raises(OwnerError):
+        resolve_pending(database, first.id, "approve")
+    repeated = run(engine, value, version="v3")
+    assert repeated["added"] == repeated["pending"] == 0
+
+
+@pytest.mark.parametrize("decision", ["pending", "approve", "dismiss"])
+def test_legacy_native_review_migration_preserves_owner_decisions(planner, monkeypatch, decision):
+    from app import planner_cache
+
+    database, engine = planner
+    value = cell()
+    value["graphics"] = [{"kind": "fill-image", "fingerprint": "synthetic-decoration",
+                          "bbox": [10, 50, 40, 70]}]
+    original = planner_cache.recognize
+
+    def legacy_recognize(value, catalog):
+        return [candidate.model_copy(update={"status": "pending", "reason": "native_review_complete"})
+                if candidate.status == "recognized" else candidate
+                for candidate in original(value, catalog)]
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(planner_cache, "recognize", legacy_recognize)
+        assert run(engine, value, version="legacy")["new_pending"] == 1
+    with engine.begin() as connection:
+        item = connection.execute(select(pending)).one()
+        assert item.kind == "ocr_add"
+        # Older deployed cards did not carry provenance. Their identity is stable.
+        proposal = json.loads(item.proposal)
+        proposal.pop("time_source")
+        proposal.pop("duration_source")
+        connection.execute(update(pending).where(pending.c.id == item.id).values(proposal=json.dumps(proposal)))
+    if decision != "pending":
+        resolve_pending(database, item.id, decision)
+    upgraded = dict(payload(value), recognition_input_version="native-auto")
+    with engine.begin() as connection:
+        first = reconcile(connection, upgraded, "planner", "native-auto")
+        repeated = reconcile(connection, upgraded, "planner", "native-auto-repeat")
+    assert first["added"] == int(decision == "pending")
+    assert first["pending"] == first["new_pending"] == 0
+    assert repeated["added"] == repeated["updated"] == repeated["pending"] == repeated["new_pending"] == 0
+    with engine.connect() as connection:
+        rows = connection.execute(select(events)).all()
+        assert len(rows) == int(decision != "dismiss")
+        assert all(not row.cancelled for row in rows)
+        assert len(connection.execute(select(objects)).all()) == int(decision != "dismiss")
+        assert connection.scalar(select(pending.c.state).where(pending.c.id == item.id)) == {
+            "pending": "superseded", "approve": "approved", "dismiss": "dismissed",
+        }[decision]
+    with pytest.raises(OwnerError):
+        resolve_pending(database, item.id, "approve")
+    if decision == "dismiss":
+        changed = cell(text="Synthetic 13:00")
+        changed["graphics"] = value["graphics"]
+        assert run(engine, changed, version="new-evidence")["added"] == 1
 
 
 def ocr_cell(lines=None, status="read"):

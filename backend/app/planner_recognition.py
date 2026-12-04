@@ -226,17 +226,31 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
     if any(s.get("visible") is not True or s.get("struck", False)
            for row in rows for s in row):
         return [pending("unsafe_text")]
-    # Unapproved marks prevent automatic application, not review of unambiguous text.
+    # Unknown raster marks may be ignored only when spatially separate from all
+    # native text. Never interpret their contents or relax vector/annotation risk.
+    # Keep review entry grouping/evidence stable for previously dismissed reviews.
     review_only = False
+    harmless_rasters = bool(graphics)
     sticker_categories = []
     for graphic in graphics:
         matches = [category for category in catalog
                    if graphic.get("kind") != "annotation" and graphic.get("fingerprint")
                    in (_get(category, "evidence", {}) or {}).get("sticker_fingerprints", [])]
+        box = graphic.get("bbox")
+        overlaps_text = box is not None and any(
+            box[0] < span["bbox"][2] and box[2] > span["bbox"][0]
+            and box[1] < span["bbox"][3] and box[3] > span["bbox"][1]
+            for row in rows for span in row)
+        if graphic.get("kind") == "fill-image" and overlaps_text:
+            review_only = True
+            harmless_rasters = False
         if len(matches) == 1:
             sticker_categories.append(matches[0])
         else:
             review_only = True
+            if (matches or graphic.get("kind") != "fill-image" or box is None
+                    or overlaps_text):
+                harmless_rasters = False
     lines = [_join_fragments(row) for row in rows]
     if review_only and any(_INSTRUCTIONS.search(line) for line in lines):
         return [pending("unsupported_instruction")]
@@ -303,12 +317,13 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
                 or before < 0 or after < 0):
             results.append(pending("unsupported_timing", evidence))
             continue
-        results.append(Candidate(status="pending" if review_only else "recognized", category_key=_get(category, "key"),
+        needs_review = review_only and not harmless_rasters
+        results.append(Candidate(status="pending" if needs_review else "recognized", category_key=_get(category, "key"),
                                  start=start, end=end, duration_minutes=duration,
                                  duration_source="pdf" if match["end"] else "category",
                                  buffer_before_minutes=before, buffer_after_minutes=after,
                                  blocking=_get(category, "blocking", True),
-                                 reason="native_review_complete" if review_only else "catalog_match",
+                                 reason="native_review_complete" if needs_review else "catalog_match",
                                  evidence_fingerprint=evidence))
     if review_only and not entries:
         results.append(pending("unknown_graphics"))

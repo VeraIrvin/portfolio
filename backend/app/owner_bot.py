@@ -98,11 +98,11 @@ def _review_details(card: ReviewCard) -> str:
 
 
 def review_notification(card: ReviewCard) -> tuple[str, InlineKeyboardMarkup]:
-    """Durable read-only entry points; mutations receive fresh single-use tokens."""
+    """Durable, version-bound owner actions; only additive approval is one tap."""
     suffix = f"{card.id}:{_review_key(card.key)}"
     controls = [InlineKeyboardButton(
-        text="Проверить и подтвердить" if card.action else "Открыть карточку",
-        callback_data=f"review:view:{suffix}",
+        text="Подтвердить" if card.action == "approve" else "Проверить и подтвердить" if card.action else "Открыть карточку",
+        callback_data=f"review:{'approve' if card.action == 'approve' else 'view'}:{suffix}",
     )]
     if card.can_preview:
         controls.append(InlineKeyboardButton(text="Фото фрагмента", callback_data=f"review:photo:{suffix}"))
@@ -125,11 +125,11 @@ def build_dispatcher(
     planner_reviews: PlannerReviews | None = None,
     review_preview: Callable[[int, str], bytes | None] | None = None,
 ) -> Dispatcher:
-    """Build an owner-only dispatcher with ephemeral, single-use 5-minute buttons.
+    """Build an owner-only dispatcher with durable additive review approvals.
 
-    `clock` returns an aware instant; monotonic time bounds button lifetime independently
-    of wall clock corrections. Restart invalidates all pending buttons. No mutation
-    lives here: the service previews and atomically checks its global revision.
+    Other mutations use ephemeral, single-use 5-minute buttons. `clock` returns an
+    aware instant; monotonic time bounds those buttons independently of wall clock
+    corrections. Services atomically revalidate every mutation against current state.
     """
     dispatcher = Dispatcher()
     dispatcher.update.outer_middleware(_PrivateOwner(owner_id))
@@ -192,12 +192,16 @@ def build_dispatcher(
 
     async def review_card(message: Message, card: ReviewCard):
         controls = []
-        if card.action:
-            controls.append(button("Принять" if card.action == "approve" else "Отменить событие", "review-confirm", (card.id, card.key, card.action)))
+        if card.action == "approve":
+            controls.append(InlineKeyboardButton(
+                text="Подтвердить", callback_data=f"review:approve:{card.id}:{_review_key(card.key)}"))
+        elif card.action:
+            controls.append(button("Отменить событие", "review-confirm", (card.id, card.key, card.action)))
         if card.can_edit:
             controls.append(button("Уточнить / Исправить", "review-edit", (card.id, card.key)))
         if card.can_preview and review_preview is not None:
-            controls.append(button("Фото фрагмента", "review-photo", (card.id, card.key)))
+            controls.append(InlineKeyboardButton(
+                text="Фото фрагмента", callback_data=f"review:photo:{card.id}:{_review_key(card.key)}"))
         controls.append(button("Отклонить", "review-confirm", (card.id, card.key, "dismiss")))
         controls.extend([
             button("Предыдущая", "review-browse", (card.section, card.id, -1)),
@@ -494,7 +498,7 @@ def build_dispatcher(
             elif command in {"today", "week", "pending", "requests", "mini", "sync", "help", "menu"}:
                 await handle_message(message.model_copy(update={"text": "/" + command}))
             return
-        if match := re.fullmatch(r"review:(view|photo|next):([1-9][0-9]*):([0-9a-f]{16})", payload):
+        if match := re.fullmatch(r"review:(approve|view|photo|next):([1-9][0-9]*):([0-9a-f]{16})", payload):
             if planner_reviews is None:
                 await send(message, "Проверка расписания временно недоступна.")
                 return
@@ -502,6 +506,11 @@ def build_dispatcher(
                 card = await asyncio.to_thread(planner_reviews.card, int(match[2]))
                 if card is None or _review_key(card.key) != match[3]:
                     await send(message, "Карточка изменилась. Откройте /pending заново.")
+                elif match[1] == "approve":
+                    if card.action != "approve":
+                        await send(message, "Это действие недоступно для карточки. Откройте /pending заново.")
+                    else:
+                        await send(message, await asyncio.to_thread(planner_reviews.decide, card.id, card.key, "approve"))
                 elif match[1] == "photo" and card.can_preview:
                     await photo(message, card.id, card.key)
                 elif match[1] == "next":
@@ -538,7 +547,7 @@ def build_dispatcher(
             elif value.kind == "review-defer":
                 editing = None
                 await send(message, "Оставлено на проверке. Новое уведомление не отправлено.", review_sections())
-            elif value.kind in {"review-confirm", "review-edit", "review-photo"} and planner_reviews is not None:
+            elif value.kind in {"review-confirm", "review-edit"} and planner_reviews is not None:
                 item, key, *decision = value.value
                 card = await asyncio.to_thread(planner_reviews.card, item)
                 if card is None or card.key != key:
@@ -554,8 +563,6 @@ def build_dispatcher(
                                "или категория | 09:00 | 10:00 | минуты до | минуты после\n"
                                "Используйте название, ключ или псевдоним объявленной категории; /rules — список. "
                                "Дата остаётся из карточки. /menu или любая команда — выйти без изменения.")
-                elif value.kind == "review-photo" and card.can_preview:
-                    await photo(message, item, key)
             elif value.kind == "review-decide" and planner_reviews is not None:
                 await send(message, await asyncio.to_thread(planner_reviews.decide, *value.value))
             elif value.kind == "review-correct" and planner_reviews is not None:

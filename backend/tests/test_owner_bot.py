@@ -564,14 +564,14 @@ class Reviews:
         self.browsed = []
 
     def card(self, item):
-        return self.item if item == self.item.id else None
+        return self.item if item == self.item.id and not self.decisions else None
 
     def browse(self, section, current=None, direction=1, *, now=None):
         self.browsed.append((section, current, direction))
         return self.item if section == self.item.section else None
 
     def decide(self, item, key, decision):
-        if key != self.item.key:
+        if item != self.item.id or key != self.item.key or self.decisions:
             raise OwnerError("Карточка изменилась.")
         self.decisions.append((item, key, decision))
         return "Решение принято"
@@ -630,23 +630,23 @@ def test_persistent_menu_and_review_card_are_owner_only():
     asyncio.run(scenario())
 
 
-def test_review_confirmation_checks_full_key_owner_and_replay():
+def test_review_card_one_tap_checks_full_key_owner_and_replay():
     async def scenario():
         reviews = Reviews()
         _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
         await feed(bot, dispatcher, message=message("/pending"))
-        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Принять")))
         confirm = labeled(session, "Подтвердить")
-        assert not reviews.decisions
         await feed(bot, dispatcher, callback_query=callback(confirm, sender=OWNER + 1))
         assert not reviews.decisions
         reviews.item.key += "changed"
         await feed(bot, dispatcher, callback_query=callback(confirm))
         assert not reviews.decisions and "изменилась" in sent(session)[-1].text
         await feed(bot, dispatcher, message=message("/pending"))
-        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Принять")))
         confirm = labeled(session, "Подтвердить")
+        count = len(sent(session))
         await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert len(sent(session)) == count + 1
+        assert sent(session)[-1].text == "Решение принято"
         await feed(bot, dispatcher, callback_query=callback(confirm))
         assert reviews.decisions == [(reviews.item.id, reviews.item.key, "approve")]
     asyncio.run(scenario())
@@ -696,26 +696,128 @@ def test_review_correction_cannot_apply_after_escape_or_expiry(monkeypatch, esca
     asyncio.run(scenario())
 
 
-def test_review_durable_notification_survives_dispatcher_restart_and_never_mutates_directly():
+def test_review_push_approval_survives_restart_without_intermediate_card():
     async def scenario():
-        reviews, crops = Reviews(), []
+        reviews = Reviews()
         text, keyboard = review_notification(reviews.item)
         assert text.count("Проверка №") == 1 and "Только для владельца" in text
-        controls = [item.callback_data for row in keyboard.inline_keyboard for item in row]
-        assert all(len(value.encode()) <= 64 for value in controls)
+        controls = [item for row in keyboard.inline_keyboard for item in row]
+        assert [item.text for item in controls].count("Подтвердить") == 1
+        assert all(len(item.callback_data.encode()) <= 64 for item in controls)
+        confirm = controls[0].callback_data
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        for control in controls:
+            await feed(bot, dispatcher, callback_query=callback(control.callback_data, sender=OWNER + 1))
+        assert session.calls == [] and not reviews.decisions
+        # A newly built dispatcher has no in-memory token from the notification.
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert [call.text for call in sent(session)] == ["Решение принято"]
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert reviews.decisions == [(reviews.item.id, reviews.item.key, "approve")]
+        assert "изменилась" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["key", "id", "delete", "unavailable"])
+def test_review_push_rejects_stale_mismatched_or_nonadditive_approval(change):
+    async def scenario():
+        reviews = Reviews()
+        _, keyboard = review_notification(reviews.item)
+        confirm = keyboard.inline_keyboard[0][0].callback_data
+        if change == "key":
+            reviews.item.key += "changed"
+        elif change == "id":
+            reviews.item.id += 1
+        else:
+            reviews.item.action = "delete" if change == "delete" else None
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert not reviews.decisions
+        assert "Решение принято" not in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_review_one_tap_transaction_rejects_change_after_card_read():
+    class ChangedReviews(Reviews):
+        def decide(self, item, key, decision):
+            self.item.key += "changed-during-approval"
+            return super().decide(item, key, decision)
+
+    async def scenario():
+        reviews = ChangedReviews()
+        _, keyboard = review_notification(reviews.item)
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, callback_query=callback(keyboard.inline_keyboard[0][0].callback_data))
+        assert not reviews.decisions
+        assert "недоступна" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+def test_review_card_photo_survives_restart_and_leaves_approval_usable():
+    async def scenario():
+        reviews, crops = Reviews(), []
         _, session, _, bot, dispatcher = harness(
             planner_reviews=reviews, review_preview=lambda *args: crops.append(args) or b"synthetic-image")
-        for control in controls:
-            await feed(bot, dispatcher, callback_query=callback(control, sender=OWNER + 1))
-        assert session.calls == [] and not crops
-        await feed(bot, dispatcher, callback_query=callback(controls[0]))
-        assert "Принять" in [item.text for row in sent(session)[-1].reply_markup.inline_keyboard for item in row]
-        assert not reviews.decisions and not crops
-        await feed(bot, dispatcher, callback_query=callback(controls[-1]))
+        await feed(bot, dispatcher, message=message("/pending"))
+        confirm, photo = labeled(session, "Подтвердить"), labeled(session, "Фото фрагмента")
+        _, session, _, bot, dispatcher = harness(
+            planner_reviews=reviews, review_preview=lambda *args: crops.append(args) or b"synthetic-image")
+        await feed(bot, dispatcher, callback_query=callback(photo))
+        assert crops == [(reviews.item.id, reviews.item.key)]
+        assert len([call for call in session.calls if isinstance(call, SendPhoto)]) == 1
+        assert not reviews.decisions
+        await feed(bot, dispatcher, callback_query=callback(confirm))
+        assert reviews.decisions == [(reviews.item.id, reviews.item.key, "approve")]
+    asyncio.run(scenario())
+
+
+def test_legacy_review_view_opens_current_card_and_stale_photo_is_rejected():
+    async def scenario():
+        reviews, crops = Reviews(), []
+        _, keyboard = review_notification(reviews.item)
+        confirm = keyboard.inline_keyboard[0][0].callback_data
+        legacy_view = confirm.replace("review:approve:", "review:view:")
+        photo = keyboard.inline_keyboard[1][0].callback_data
+        next_card = keyboard.inline_keyboard[2][0].callback_data
+        _, session, _, bot, dispatcher = harness(
+            planner_reviews=reviews, review_preview=lambda *args: crops.append(args) or b"synthetic-image")
+        await feed(bot, dispatcher, callback_query=callback(legacy_view))
+        assert labeled(session, "Подтвердить") == confirm
+        assert not reviews.decisions
+        await feed(bot, dispatcher, callback_query=callback(next_card))
         assert reviews.browsed[-1] == ("ready", reviews.item.id, 1)
         reviews.item.key += "changed"
-        await feed(bot, dispatcher, callback_query=callback(controls[1]))
+        await feed(bot, dispatcher, callback_query=callback(photo))
         assert not crops and "изменилась" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("decision", ["approve", "delete", "dismiss"])
+def test_explicit_slash_review_decisions_still_require_confirmation(decision):
+    async def scenario():
+        reviews = Reviews()
+        reviews.item.action = "delete" if decision == "delete" else "approve"
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, message=message(f"/pending {reviews.item.id} {decision}"))
+        assert not reviews.decisions and "Подтвердите изменение" in sent(session)[-1].text
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Подтвердить")))
+        assert reviews.decisions == [(reviews.item.id, reviews.item.key, decision)]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("decision,label", [("delete", "Отменить событие"), ("dismiss", "Отклонить")])
+def test_destructive_review_card_actions_still_require_confirmation(decision, label):
+    async def scenario():
+        reviews = Reviews()
+        reviews.item.action = "delete"
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        _, keyboard = review_notification(reviews.item)
+        await feed(bot, dispatcher, callback_query=callback(keyboard.inline_keyboard[0][0].callback_data))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, label)))
+        assert not reviews.decisions and "Подтвердите изменение" in sent(session)[-1].text
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Подтвердить")))
+        assert reviews.decisions == [(reviews.item.id, reviews.item.key, decision)]
     asyncio.run(scenario())
 
 
@@ -732,7 +834,7 @@ def test_review_unknown_values_and_sections_do_not_offer_invalid_actions():
         assert "Длительность: неизвестна" in sent(session)[-1].text
         assert "Дорога до: неизвестно; после: неизвестно" in sent(session)[-1].text
         labels = [item.text for row in sent(session)[-1].reply_markup.inline_keyboard for item in row]
-        assert "Принять" not in labels and "Отменить событие" not in labels
+        assert "Подтвердить" not in labels and "Отменить событие" not in labels
         await feed(bot, dispatcher, callback_query=callback(labeled(session, "Следующая")))
         assert reviews.browsed[-1] == ("clarify", reviews.item.id, 1)
     asyncio.run(scenario())
