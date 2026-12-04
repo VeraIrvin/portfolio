@@ -426,7 +426,11 @@ def test_rclone_uses_exact_single_object_and_suppresses_stderr(worker, tmp_path,
     ("token refresh failed: invalid_grant", "drive_auth"),
     ("googleapi: Error 503: Synthetic upstream unavailable", "drive_unavailable"),
     ("read response: context deadline exceeded", "drive_timeout"),
-    ("network error 403; rate limit", "transport"),
+    ("network error 403; rate limit", None),
+    ("unable to read response: connection reset by peer", "drive_network"),
+    ("Get synthetic URL: x509: certificate signed by unknown authority", "drive_tls"),
+    ("error: directory not found", "drive_not_found"),
+    ("config file not found", "rclone_config"),
 ])
 def test_rclone_classifies_quota_without_exposing_diagnostics(worker, tmp_path, capfd, error, code):
     executable = tmp_path / "fake-rclone"
@@ -438,8 +442,9 @@ def test_rclone_classifies_quota_without_exposing_diagnostics(worker, tmp_path, 
     executable.chmod(0o700)
     config = SyncConfig(worker.config.database, worker.config.destination, "synthetic:one.pdf",
                         tmp_path / "isolated.conf", str(executable))
-    for operation in (Rclone(config).stat, lambda: Rclone(config).fetch(tmp_path / "input.pdf")):
-        with pytest.raises(SyncFailure, match=f"^{code}$"):
+    for operation, fallback in ((Rclone(config).stat, "drive_lookup_failed"),
+                                (lambda: Rclone(config).fetch(tmp_path / "input.pdf"), "drive_download_failed")):
+        with pytest.raises(SyncFailure, match=f"^{code or fallback}$"):
             operation()
     assert capfd.readouterr() == ("", "")
 
@@ -472,6 +477,32 @@ def test_drive_root_alias_avoids_api_lookup_without_overriding_scoped_remotes(
     monkeypatch.setattr("app.drive_sync._run", metadata)
     Rclone(config).stat()
     assert options == [("--drive-root-folder-id", "root") if uses_alias else ()]
+
+
+@pytest.mark.parametrize("error", ["drive_not_found", "rate_limited", "drive_access"])
+def test_root_alias_falls_back_only_on_missing_path(worker, tmp_path, monkeypatch, error):
+    profile = tmp_path / "synthetic.conf"
+    profile.write_text("[sample]\ntype = drive\n")
+    config = SyncConfig(worker.config.database, worker.config.destination, "sample:folder/one.pdf", profile)
+    modes = []
+
+    def metadata(argv, **kwargs):
+        alias = "--drive-root-folder-id" in argv
+        modes.append(alias)
+        if alias:
+            raise SyncFailure(error)
+        return json.dumps({"Size": 5, "Hashes": {"MD5": "1" * 32}, "ID": "synthetic",
+                           "ModTime": "2026-01-01T00:00:00Z"}).encode()
+
+    monkeypatch.setattr("app.drive_sync._run", metadata)
+    transport = Rclone(config)
+    if error == "drive_not_found":
+        assert transport.stat()["id"] == transport.stat()["id"] == "synthetic"
+        assert modes == [True, False, False]
+    else:
+        with pytest.raises(SyncFailure, match=f"^{error}$"):
+            transport.stat()
+        assert modes == [True]
 
 
 @pytest.mark.parametrize(("code", "reason"), [

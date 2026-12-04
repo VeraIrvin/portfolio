@@ -148,6 +148,15 @@ def _transport_failure(diagnostic) -> str:
                 code = "drive_timeout"
             elif b"no such host" in lowered:
                 code = "drive_dns"
+            elif b"config file" in lowered and (b"permission denied" in lowered or b"not found" in lowered):
+                code = "rclone_config"
+            elif any(reason in lowered for reason in (b"directory not found", b"object not found", b"file not found")):
+                code = "drive_not_found"
+            elif b"x509:" in lowered or b"tls:" in lowered or b"certificate verify" in lowered:
+                code = "drive_tls"
+            elif any(reason in lowered for reason in (b"connection reset", b"connection refused",
+                                                       b"network is unreachable", b"unexpected eof")):
+                code = "drive_network"
     return code
 
 
@@ -177,7 +186,17 @@ def _run(argv: list[str], *, limit: int, parser: bool = False, input_bytes: byte
         except subprocess.TimeoutExpired:
             raise SyncFailure("parser_timeout" if parser else "drive_timeout") from None
         except subprocess.CalledProcessError as exc:
-            code = ("parser_resources" if exc.returncode < 0 else "parser") if parser else _transport_failure(diagnostic)
+            if parser:
+                code = "parser_resources" if exc.returncode < 0 else "parser"
+            else:
+                code = _transport_failure(diagnostic)
+                if code == "transport":
+                    if exc.returncode in (3, 4):
+                        code = "drive_not_found"
+                    elif exc.returncode < 0:
+                        code = "rclone_interrupted"
+                    else:
+                        code = "drive_download_failed" if argv[3] == "copyto" else "drive_lookup_failed"
             raise SyncFailure(code) from None
         except (OSError, subprocess.SubprocessError):
             raise SyncFailure("parser" if parser else "rclone_runtime") from None
@@ -224,10 +243,19 @@ class Rclone:
                 *args, "--use-json-log", *self.root_options)
 
     def stat(self) -> dict:
-        raw = _run(self._argv(
+        args = (
             "lsjson", self.config.source, "--stat", "--hash",
             "--contimeout", "5s", "--timeout", "15s", "--retries", "1", "--low-level-retries", "1", *DRIVE_PACING,
-        ), limit=65536)
+        )
+        try:
+            raw = _run(self._argv(*args), limit=65536)
+        except SyncFailure as exc:
+            if not self.root_options or str(exc) != "drive_not_found":
+                raise
+            # Some roots require the canonical ID. Retry only a missing-path
+            # result, never permission or quota failures, and remember fallback.
+            self.root_options = ()
+            raw = _run(self._argv(*args), limit=65536)
         try:
             item = json.loads(raw)
             size = item["Size"]
@@ -726,6 +754,12 @@ def sync_status(database: Path) -> str:
             "drive_not_found": "; файл не найден или недоступен",
             "drive_timeout": "; Google Drive не ответил вовремя",
             "drive_dns": "; не удалось найти сервер Google",
+            "drive_tls": "; не удалось проверить защищённое соединение с Google",
+            "drive_network": "; соединение с Google прервалось",
+            "drive_download_failed": "; rclone не смог скачать PDF",
+            "drive_lookup_failed": "; rclone не смог найти метаданные PDF",
+            "rclone_config": "; rclone не смог открыть настройки подключения",
+            "rclone_interrupted": "; процесс rclone был остановлен",
             "drive_unavailable": "; Google Drive временно недоступен",
             "rclone_cli": "; rclone не принял параметры запуска",
             "rclone_runtime": "; не удалось запустить rclone",
