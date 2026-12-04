@@ -4,7 +4,8 @@ import os
 import sqlite3
 import subprocess
 import sys
-from datetime import date
+from contextlib import closing
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pymupdf
@@ -392,7 +393,8 @@ def test_rclone_uses_exact_single_object_and_suppresses_stderr(worker, tmp_path,
         "#!/usr/bin/env python3\nimport json,sys\n"
         "assert sys.argv[1:3] == ['--config', sys.argv[2]]\n"
         "assert sys.argv[3:7] == ['lsjson','synthetic:one.pdf','--stat','--hash']\n"
-        "assert sys.argv[7:] == ['--contimeout','5s','--timeout','15s','--retries','1','--low-level-retries','1']\n"
+        "assert sys.argv[7:] == ['--contimeout','5s','--timeout','15s','--retries','1','--low-level-retries','1',"
+        "'--tpslimit','2','--tpslimit-burst','1']\n"
         "print('SYNTHETIC PRIVATE STDERR', file=sys.stderr)\n"
         f"print(json.dumps({{'Size': 12, 'Hashes': {hashes!r}, 'ModTime': '2026-12-01T10:00:00Z', 'ID': 'id'}}))\n"
     )
@@ -406,6 +408,66 @@ def test_rclone_uses_exact_single_object_and_suppresses_stderr(worker, tmp_path,
         metadata = Rclone(config).stat()
         assert (metadata["size"], metadata["md5"]) == (12, expected)
     assert "PRIVATE" not in repr(capsys.readouterr())
+
+
+@pytest.mark.parametrize(("error", "code"), [
+    ("googleapi: Error 403: Synthetic quota message, rateLimitExceeded", "rate_limited"),
+    ("googleapi: Error 403: Synthetic quota message, userRateLimitExceeded", "rate_limited"),
+    ("googleapi: Error 429: Synthetic text", "rate_limited"),
+    ("googleapi: Error 403: Access denied, insufficientPermissions", "transport"),
+    ("network error 403; rate limit", "transport"),
+])
+def test_rclone_classifies_quota_without_exposing_diagnostics(worker, tmp_path, capfd, error, code):
+    executable = tmp_path / "fake-rclone"
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport sys\n"
+        f"print({('PRIVATE SYNTHETIC ' + error)!r}, file=sys.stderr)\n"
+        "sys.exit(1)\n"
+    )
+    executable.chmod(0o700)
+    config = SyncConfig(worker.config.database, worker.config.destination, "synthetic:one.pdf",
+                        tmp_path / "isolated.conf", str(executable))
+    for operation in (Rclone(config).stat, lambda: Rclone(config).fetch(tmp_path / "input.pdf")):
+        with pytest.raises(SyncFailure, match=f"^{code}$"):
+            operation()
+    assert capfd.readouterr() == ("", "")
+
+
+def test_rate_limit_respects_persisted_retry_and_recovers_without_redownload(worker, monkeypatch):
+    clock = datetime(2030, 1, 1, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr("app.drive_sync.datetime", FrozenDateTime)
+    assert worker.run_once(today=TODAY) == "accepted"
+    real_stat = worker.transport.stat
+    calls = 0
+
+    def throttled():
+        nonlocal calls
+        calls += 1
+        raise SyncFailure("rate_limited")
+
+    monkeypatch.setattr(worker.transport, "stat", throttled)
+    for count, delay in enumerate((120, 240, 480, 900, 900), start=1):
+        assert worker.run_once(today=TODAY) == "unavailable: rate_limited"
+        clock += timedelta(seconds=delay - 1)
+        with closing(SyncWorker(worker.config, transport=worker.transport)) as restarted:
+            assert restarted.run_once(today=TODAY) == "deferred: rate_limited"
+        assert calls == count
+        assert worker.config.destination.read_bytes() == PDF_A
+        clock += timedelta(seconds=1)
+    assert "Google Drive ограничил запросы" in sync_status(worker.config.database)
+    with worker.engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(notices).where(
+            notices.c.key.like("sync-failure:%"))) == 1
+    monkeypatch.setattr(worker.transport, "stat", real_stat)
+    assert worker.run_once(today=TODAY) == "unchanged"
+    assert "сбоев не зарегистрировано" in sync_status(worker.config.database)
+    assert worker.transport.downloads == worker.parser.calls == 1
 
 
 def test_parser_subprocess_rejects_truncated_pdf_and_accepts_real_synthetic_pdf(tmp_path):

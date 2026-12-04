@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -34,6 +34,10 @@ from app.planner_ocr import runtime_signature
 
 MAX_RESULT_BYTES = 8 * 1024 * 1024
 POLL_SECONDS = 60
+MAX_RATE_RETRY_SECONDS = 15 * 60
+DRIVE_PACING = ("--tpslimit", "2", "--tpslimit-burst", "1")
+GOOGLE_ERROR = re.compile(rb"googleapi: Error (403|429):([^\r\n]*)", re.I)
+RATE_REASON = re.compile(rb"\b(?:rateLimitExceeded|userRateLimitExceeded)\b", re.I)
 RECOGNITION_VERSION = 5
 MAX_OCR_REUSE_BYTES = 512 * 1024
 OCR_ENV = (
@@ -91,6 +95,14 @@ def _limits(output_bytes: int, *, parser: bool = False) -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
+def _transport_failure(diagnostic) -> str:
+    diagnostic.seek(0)
+    for match in GOOGLE_ERROR.finditer(diagnostic.read(65536)):
+        if match[1] == b"429" or RATE_REASON.search(match[2]):
+            return "rate_limited"
+    return "transport"
+
+
 def _run(argv: list[str], *, limit: int, parser: bool = False, input_bytes: bytes | None = None) -> bytes:
     # Disk-backed output is bounded even when an untrusted parser floods stdout.
     environment = None
@@ -105,19 +117,20 @@ def _run(argv: list[str], *, limit: int, parser: bool = False, input_bytes: byte
             environment["PYTHONPATH"] = os.environ["PYTHONPATH"]
         if os.environ.get("SCHEDULE_PLANNER_OCR") == "1":
             environment.update((name, os.environ[name]) for name in OCR_ENV if name in os.environ)
-    with tempfile.TemporaryFile() as output:
+    diagnostics = nullcontext(subprocess.DEVNULL) if parser else tempfile.TemporaryFile()
+    with tempfile.TemporaryFile() as output, diagnostics as diagnostic:
         try:
             subprocess.run(
                 argv, input=input_bytes, stdin=subprocess.DEVNULL if input_bytes is None else None,
-                stdout=output, stderr=subprocess.DEVNULL,
+                stdout=output, stderr=diagnostic,
                 check=True, timeout=60 if parser else 120, umask=0o077, env=environment,
                 preexec_fn=lambda: _limits(limit, parser=parser),
             )
         except subprocess.TimeoutExpired:
             raise SyncFailure("parser_timeout" if parser else "transport") from None
         except subprocess.CalledProcessError as exc:
-            raise SyncFailure("parser_resources" if parser and exc.returncode < 0
-                              else "parser" if parser else "transport") from None
+            code = ("parser_resources" if exc.returncode < 0 else "parser") if parser else _transport_failure(diagnostic)
+            raise SyncFailure(code) from None
         except (OSError, subprocess.SubprocessError):
             raise SyncFailure("parser" if parser else "transport") from None
         if output.tell() > limit:
@@ -136,7 +149,7 @@ class Rclone:
     def stat(self) -> dict:
         raw = _run(self._argv(
             "lsjson", self.config.source, "--stat", "--hash",
-            "--contimeout", "5s", "--timeout", "15s", "--retries", "1", "--low-level-retries", "1",
+            "--contimeout", "5s", "--timeout", "15s", "--retries", "1", "--low-level-retries", "1", *DRIVE_PACING,
         ), limit=65536)
         try:
             item = json.loads(raw)
@@ -159,7 +172,7 @@ class Rclone:
         # copyto addresses exactly one configured file; never enumerate its parent.
         limit = _pdf_limit()
         _run(self._argv("copyto", self.config.source, str(path), "--max-size", str(limit),
-                        "--retries", "1", "--low-level-retries", "1"), limit=limit)
+                        "--retries", "1", "--low-level-retries", "1", *DRIVE_PACING), limit=limit)
 
 
 def _mtime(value: str) -> datetime:
@@ -383,6 +396,8 @@ class SyncWorker:
         try:
             with owner_lock(self.config.database):
                 data = self._read()
+                if local is None and data.get("retry_at") and datetime.now(UTC) < _mtime(data["retry_at"]):
+                    return "deferred: rate_limited"
                 try:
                     self._prune(data)
                     ocr_signature = runtime_signature()
@@ -437,12 +452,22 @@ class SyncWorker:
                         return "unavailable: " + code
                     # Do not accidentally persist a failed final transaction's in-memory acceptance.
                     data = self._read()
-                    now = datetime.now(UTC).isoformat()
+                    now = datetime.now(UTC)
                     fresh = not data.get("failure_since")
-                    data.update(failure_since=data.get("failure_since") or now,
+                    limited = code == "rate_limited"
+                    if limited:
+                        delay = min(MAX_RATE_RETRY_SECONDS, 2 * data.get("rate_limit_delay", POLL_SECONDS))
+                        data.update(rate_limit_delay=delay, retry_at=(now + timedelta(seconds=delay)).isoformat())
+                    else:
+                        data.pop("rate_limit_delay", None)
+                        data.pop("retry_at", None)
+                    stamp = now.isoformat()
+                    data.update(failure_since=data.get("failure_since") or stamp,
                                 failure_code=code, failures=data.get("failures", 0) + 1)
-                    self._save(data, ("sync-failure:" + now, "Синхронизация планера недоступна. Последний принятый снимок сохранён.")
-                               if fresh else None)
+                    notice = ("Google Drive временно ограничил запросы. Повторю автоматически; "
+                              "последний принятый снимок сохранён." if limited else
+                              "Синхронизация планера недоступна. Последний принятый снимок сохранён.")
+                    self._save(data, ("sync-failure:" + stamp, notice) if fresh else None)
                     return "unavailable: " + code
         except SyncFailure as exc:
             return "unavailable: " + str(exc)
@@ -472,6 +497,8 @@ class SyncWorker:
                     and accepted["horizon"] == window and accepted.get("file_stamp") is not None
                     and _file_stamp(self.config.destination) == accepted["file_stamp"]):
                 accepted["pdf_path"] = _preview_path(self.config.database, self.config.destination)
+                data.pop("rate_limit_delay", None)
+                data.pop("retry_at", None)
                 data.update(last_success=datetime.now(UTC).isoformat(),
                             failure_since=None, failure_code=None, failures=0)
                 self._save(data)
@@ -555,6 +582,8 @@ class SyncWorker:
             else:
                 os.chmod(path, 0o600)
             changed = not accepted or accepted["sha256"] != sha or accepted["horizon"] != window
+            data.pop("rate_limit_delay", None)
+            data.pop("retry_at", None)
             version_changed = not accepted or accepted["sha256"] != sha
             data.update(accepted={"fingerprint": before, "sha256": sha, "horizon": window,
                                   "recognition_version": RECOGNITION_VERSION,
@@ -599,7 +628,10 @@ def sync_status(database: Path) -> str:
         data = json.loads(raw) if raw else {}
         success = data.get("last_success") or "ещё не было"
         outage = data.get("failure_since")
-        return "Планер: последняя успешная синхронизация — " + success + ("; недоступен с " + outage if outage else "; сбоев не зарегистрировано")
+        detail = ("; Google Drive ограничил запросы, следующая попытка не раньше " + data["retry_at"]
+                  if data.get("failure_code") == "rate_limited" and data.get("retry_at") else "")
+        return "Планер: последняя успешная синхронизация — " + success + (
+            "; недоступен с " + outage + detail if outage else "; сбоев не зарегистрировано")
     except (OSError, SQLAlchemyError):
         return "Планер: статус синхронизации недоступен"
     finally:
@@ -637,9 +669,10 @@ def main() -> int:
             started = time.monotonic()
             result = worker.run_once(local=arguments.local, apply_local=arguments.apply_local,
                                      reprocess_local=arguments.reprocess_local)
-            print("Planner sync: " + result, flush=True)
+            if arguments.once or arguments.local or not result.startswith("deferred"):
+                print("Planner sync: " + result, flush=True)
             if arguments.once or arguments.local:
-                return 1 if result.startswith("unavailable") else 0
+                return int(result.startswith(("unavailable", "deferred")))
             time.sleep(max(0, POLL_SECONDS - (time.monotonic() - started)))
     except KeyboardInterrupt:
         return 0
