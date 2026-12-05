@@ -297,7 +297,8 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
         if len(initial) == 1 and ";" not in lines[last]:
             clock = initial[0]
             label = _normal(text[:clock.start()] + " " + text[clock.end():])
-            if label and label not in labels and not (_INSTRUCTIONS.search(label) or _SPECIAL.search(label)):
+            if (clock.start() == 0 and label and label not in labels
+                    and not (_INSTRUCTIONS.search(label) or _SPECIAL.search(label))):
                 for next_position in range(position + 1, len(entries)):
                     fragment, begin, end_line = entries[next_position]
                     if (begin != last + 1 or begin != end_line or ";" in lines[begin]
