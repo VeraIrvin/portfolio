@@ -23,6 +23,12 @@ test('ignores old week preference, navigates months and splits midnight by calen
   await page.getByRole('button', { name: 'Select Tuesday, 29 February 2028' }).click();
   await expect(page.getByText('23:30–24:00', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Select Tuesday, 29 February 2028' })).toHaveAttribute('aria-pressed', 'true');
+  const meeting = page.getByRole('region', { name: 'Meeting requests' });
+  await expect(meeting.getByText('Monday, 28 February 2028', { exact: true })).toBeVisible();
+  await expect(meeting.getByText('12:00:00', { exact: true })).toBeVisible();
+  await expect(meeting).not.toContainText('Selected:');
+  await expect(page.getByText('Choose free time in the form — no dragging required.')).toHaveCount(0);
+  await expect(page.locator('header').getByText('Moscow · UTC+3')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Week', exact: true })).toHaveCount(0);
   await expect(page.getByRole('region', { name: /Week calendar/ })).toHaveCount(0);
   await page.getByRole('button', { name: 'Next', exact: true }).click();

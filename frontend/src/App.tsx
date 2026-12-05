@@ -82,12 +82,8 @@ export function App() {
     <main className="schedule">
       <header className="page-header">
         <h1>Schedule</h1>
-        <div className="moscow-clock">
-          <span>{longDateFormatter.format(now)}</span>
-          <span><time dateTime={new Date(now).toISOString()}>{clockFormatter.format(now)}</time> <span className="zone">Moscow · UTC+3</span></span>
-        </div>
       </header>
-      {!available ? <p className="unavailable" role="status">Schedule unavailable</p> : <>
+      {available && (
         <div className="toolbar">
           <h2>{monthFormatter.format(midnight(start))}</h2>
           <nav aria-label="Calendar navigation">
@@ -96,10 +92,15 @@ export function App() {
             <button aria-label="Next" disabled={start >= latest} onClick={() => move(1)}>→</button>
           </nav>
         </div>
-        <section className="meeting-entry" aria-label="Meeting requests">
-          <div><p>Selected: {longDateFormatter.format(midnight(selected))}</p><p className="field-help">Choose free time in the form — no dragging required.</p></div>
-          <button type="button" onClick={() => setMeetingOpen(true)}>Propose a meeting</button>
-        </section>
+      )}
+      <section className="meeting-entry" aria-label="Meeting requests">
+        <div className="moscow-clock">
+          <span>{longDateFormatter.format(now)}</span>
+          <span><time dateTime={new Date(now).toISOString()}>{clockFormatter.format(now)}</time> <span className="zone">Moscow · UTC+3</span></span>
+        </div>
+        {available && <button type="button" onClick={() => setMeetingOpen(true)}>Propose a meeting</button>}
+      </section>
+      {!available ? <p className="unavailable" role="status">Schedule unavailable</p> :
         <div className="month-grid" aria-label="Month calendar">
           {weekdays.map(day => <div key={day} className="weekday"><abbr title={day}>{day.slice(0, 3)}</abbr></div>)}
           {monthDays(selected).map(date => {
@@ -112,7 +113,7 @@ export function App() {
             </div>;
           })}
         </div>
-      </>}
+      }
       <MeetingRequest open={meetingOpen} selected={selected} data={data} now={now} onClose={() => setMeetingOpen(false)} onConflict={() => { void refresh(); }} />
     </main>
   );

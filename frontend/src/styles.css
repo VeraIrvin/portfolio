@@ -10,8 +10,8 @@
 .schedule { max-width: 1440px; margin: auto; padding: 48px 40px 64px; }
 .page-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; padding-bottom: 36px; border-bottom: 1px solid #262626; }
 h1 { margin: 0; font-size: clamp(36px, 5vw, 58px); font-weight: 400; letter-spacing: -.055em; line-height: 1; }
-.moscow-clock { display: flex; flex-direction: column; gap: 7px; text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; }
-.zone { color: #737373; margin-left: 8px; }
+.moscow-clock { display: flex; flex-direction: column; gap: 7px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.zone { color: #737373; }
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 24px 0; }
 .toolbar h2 { flex: 1; margin: 0; font-size: 18px; font-weight: 400; text-align: center; }
 .toolbar button { background: white; border: 0; padding: 8px 10px; font-size: 14px; }
@@ -31,8 +31,6 @@ abbr[title] { text-decoration: none; }
 @media (max-width: 700px) {
   .schedule { padding: 28px 12px 40px; }
   .page-header { gap: 12px; padding-bottom: 24px; }
-  .moscow-clock { font-size: 10px; }
-  .zone { display: block; margin: 4px 0 0; }
   .toolbar { flex-wrap: wrap; gap: 12px; padding: 16px 0; }
   .toolbar h2 { order: 3; flex-basis: 100%; text-align: left; font-size: 15px; line-height: 1.5; }
   .weekday { padding: 10px 3px; font-size: 9px; letter-spacing: 0; }
@@ -45,7 +43,7 @@ abbr[title] { text-decoration: none; }
 }
 
 .meeting-entry { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
-.meeting-entry p { margin: 0 0 5px; }
+.page-header + .meeting-entry { margin-top: 20px; }
 .meeting-entry button, .send-request { padding: 11px 16px; background: #242424; color: white; border: 1px solid #242424; border-radius: 3px; }
 .meeting-dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 24px; box-sizing: border-box; border: 1px solid #737373; border-radius: 5px; overflow-y: auto; color: #242424; }
 .meeting-dialog::backdrop { background: rgb(0 0 0 / 40%); }
