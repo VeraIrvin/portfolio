@@ -83,6 +83,31 @@ test('authenticated calendar uses event time, memory Bearer and explicit preview
   expect(localStorage.getItem('synthetic-memory-token')).toBeNull();
 });
 
+test('month navigation retains the selected day and day clicks seed event creation', async () => {
+  install(); render(<MiniApp />);
+  await screen.findByText('Synthetic sync idle');
+  const calendar = within(screen.getByRole('region', { name: 'Private calendar' }));
+  expect(calendar.queryByRole('button', { name: 'Week' })).toBeNull();
+  fireEvent.change(screen.getByLabelText('Date', { exact: true }), { target: { value: '2028-01-31' } });
+  await calendar.findByRole('button', { name: '2028-01-31', pressed: true });
+  fireEvent.click(calendar.getByRole('button', { name: 'Next month' }));
+  await calendar.findByRole('heading', { name: 'February 2028' });
+  await calendar.findByRole('button', { name: '2028-02-29', pressed: true });
+  expect((screen.getByLabelText('Date', { exact: true }) as HTMLInputElement).value).toBe('2028-02-29');
+  fireEvent.click(calendar.getByRole('button', { name: '2028-02-15' }));
+  await calendar.findByRole('button', { name: '2028-02-15', pressed: true });
+  screen.getByRole('region', { name: 'Edit schedule' }).parentElement!.scrollIntoView = vi.fn();
+  fireEvent.click(calendar.getByRole('button', { name: 'Add event' }));
+  expect((screen.getByLabelText('Event start') as HTMLInputElement).value).toBe('2028-02-15T09:00');
+  fireEvent.click(calendar.getByRole('button', { name: 'Previous month' }));
+  await calendar.findByRole('heading', { name: 'January 2028' });
+  await calendar.findByRole('button', { name: '2028-01-15', pressed: true });
+  fireEvent.click(calendar.getByRole('button', { name: 'Today' }));
+  await waitFor(() => expect((screen.getByLabelText('Date', { exact: true }) as HTMLInputElement).value)
+    .toBe(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit' }).format(Date.now())));
+  expect(calls.filter(call => call.path.includes('/calendar?')).every(call => !call.path.includes('view='))).toBe(true);
+});
+
 test('owner authorization failure removes already rendered private workspace', async () => {
   install({ privateStatus: 401 }); render(<MiniApp />);
   await screen.findByText(/Session expired/);

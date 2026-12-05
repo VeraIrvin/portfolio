@@ -82,8 +82,9 @@ def test_calendar_crud_stale_apply_and_undo(private_api):
     assert client.post(API + "/actions/apply", json={"action": ADD, "revision": draft["revision"]}, headers=headers).status_code == 409
     calendar = client.get(API + "/calendar", params={"view": "week", "date": "2027-01-04"}, headers=headers).json()
     assert calendar["date"] == "2027-01-04"
-    assert calendar["start"] == "2027-01-04T00:00:00+03:00"
-    assert calendar["end"] == "2027-01-11T00:00:00+03:00"
+    assert calendar["view"] == "month"
+    assert calendar["start"] == "2027-01-01T00:00:00+03:00"
+    assert calendar["end"] == "2027-02-01T00:00:00+03:00"
     entry, = calendar["entries"]
     assert entry["title"] == ADD["title"] and entry["blocking"] is True
     moved = {"name": "move", "ref": entry["ref"], "times": {
@@ -95,6 +96,27 @@ def test_calendar_crud_stale_apply_and_undo(private_api):
     restored, = client.get(API + "/calendar?date=2027-01-04", headers=headers).json()["entries"]
     assert datetime.fromisoformat(restored["timing"]["start"]).hour == 11  # UTC, corresponding to 14:00 Moscow
     assert client.post(API + "/actions/undo", json={"change_id": created["change_id"]}, headers=headers).status_code == 409
+
+
+@pytest.mark.parametrize("selected,start,end", [
+    ("2028-02-29", "2028-02-01", "2028-03-01"),
+    ("2027-12-31", "2027-12-01", "2028-01-01"),
+])
+def test_calendar_month_interval_ignores_legacy_view(private_api, selected, start, end):
+    client, headers, _, _ = private_api
+    for day in (start, selected, end):
+        apply(client, headers, {"name": "add", "title": day, "times": {
+            "start": f"{day}T09:00:00+03:00", "end": f"{day}T10:00:00+03:00",
+        }})
+    for view in (None, "month", "week"):
+        params = {"date": selected, **({"view": view} if view else {})}
+        response = client.get(API + "/calendar", params=params, headers=headers)
+        assert response.status_code == 200
+        calendar = response.json()
+        assert calendar["date"] == selected and calendar["view"] == "month"
+        assert calendar["start"] == f"{start}T00:00:00+03:00"
+        assert calendar["end"] == f"{end}T00:00:00+03:00"
+        assert {entry["title"] for entry in calendar["entries"]} == {start, selected}
 
 
 def test_private_domain_views_and_confirmation(private_api):

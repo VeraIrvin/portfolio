@@ -586,7 +586,7 @@ class Reviews:
 
     def browse(self, section, current=None, direction=1, *, now=None):
         self.browsed.append((section, current, direction))
-        return self.item if section == self.item.section else None
+        return self.card(self.item.id) if section == self.item.section else None
 
     def decide(self, item, key, decision):
         if item != self.item.id or key != self.item.key or self.decisions:
@@ -725,16 +725,50 @@ def test_end_only_reply_asks_for_missing_start_once_and_clears_used_buttons():
     asyncio.run(scenario())
 
 
-def test_labeled_reply_directly_after_pending_applies_to_the_shown_card():
+@pytest.mark.parametrize("reply", ["начало 17:30, окончание 21:30", "17:30–21:30",
+                                  "закончится в 16\nкатегория - семинар", "закончится в 16"])
+def test_time_reply_directly_after_pending_applies_without_category(reply):
     async def scenario():
         reviews = Reviews()
         service, session, _, bot, dispatcher = harness(planner_reviews=reviews)
         await feed(bot, dispatcher, message=message("/pending"))
-        reply = "категория - семинар\nвремя начала 17:30, окончание 21:30"
         await feed(bot, dispatcher, message=message(reply))
         assert reviews.corrections == [(reviews.item.id, reviews.item.key, reply)]
         assert not service.applied
         assert [x.text for x in sent(session)][-1] == "Исправление принято"
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("decision", ["approve", "dismiss", "clarify"])
+def test_next_card_opens_after_a_decision_without_pending_command(decision):
+    class TwoReviews(Reviews):
+        def __init__(self):
+            super().__init__()
+            self.next = SimpleNamespace(**(vars(self.item) | {
+                "id": 32, "key": "other-synthetic-key", "section": "clarify", "action": None,
+                "reason": "Вторая запись в очереди",
+            }))
+
+        def browse(self, section, current=None, direction=1, *, now=None):
+            if self.decisions or self.corrections:
+                return self.next if section == self.next.section else None
+            return super().browse(section, current, direction, now=now)
+
+    async def scenario():
+        reviews, active = TwoReviews(), []
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews, activate_review=active.append)
+        await feed(bot, dispatcher, message=message("/pending"))
+        if decision == "dismiss":
+            await feed(bot, dispatcher, callback_query=callback(labeled(session, "Отклонить")))
+        elif decision == "approve":
+            await feed(bot, dispatcher, message=message("подтверждаю"))
+        else:
+            await feed(bot, dispatcher, callback_query=callback(labeled(session, "Уточнить")))
+            await feed(bot, dispatcher, message=message("17:30–21:30"))
+        assert active == [31, 32]
+        assert "Вторая запись в очереди" in sent(session)[-1].text
+        assert sum("Вторая запись в очереди" in item.text for item in sent(session)) == 1
+        assert labeled(session, "Уточнить").startswith("review:clarify:32:")
     asyncio.run(scenario())
 
 

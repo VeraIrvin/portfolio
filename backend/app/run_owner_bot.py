@@ -49,13 +49,12 @@ from app.work_calendar import WorkCalendar, load_work_calendar
 logger = logging.getLogger(__name__)
 
 MENU_COMMANDS = (
-    ("menu", "Меню действий"),
-    ("today", "Расписание на сегодня"),
-    ("week", "Расписание на неделю"),
-    ("add", "Добавить событие"),
-    ("pending", "События на проверке"),
-    ("requests", "Заявки на встречу"),
     ("mini", "Открыть личный календарь"),
+    ("pending", "События на проверке"),
+    ("add", "Добавить событие"),
+    ("today", "Расписание на сегодня"),
+    ("requests", "Заявки на встречу"),
+    ("menu", "Меню действий"),
 )
 
 
@@ -144,37 +143,41 @@ async def summary_loop(
         await asyncio.sleep(15)
 
 
-async def sync_notice_loop(bot: Bot, queue: SyncNotices, reviews: PlannerReviews | None = None) -> None:
+async def sync_notice_loop(bot: Bot, queue: SyncNotices, reviews: PlannerReviews | None = None, *,
+                           review_lock: asyncio.Lock | None = None) -> None:
+    lock = review_lock if review_lock is not None else asyncio.Lock()
     while True:
-        try:
-            notice = await asyncio.to_thread(queue.claim, utc_now())
-            if notice is not None:
-                try:
-                    summary = notice.key.startswith(("sync-accepted:", "sync-horizon:"))
-                    batch = re.fullmatch(r"planner-review:([1-9][0-9]{0,18}):([1-9][0-9]{0,18})", notice.key)
-                    if batch:
-                        first = notice.review_item or int(batch[1])
-                        last = notice.review_item or int(batch[2])
-                        card = await asyncio.to_thread(reviews.notification, first, last,
-                                                       now=utc_now()) if reviews else None
-                        if card is not None:
-                            text, keyboard = review_notification(card)
-                            await send_telegram(bot, notice.owner, text, reply_markup=keyboard, protect_content=True)
-                    elif not summary:
-                        match = re.fullmatch(r"meeting-request:([1-9][0-9]*)", notice.key)
-                        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-                            InlineKeyboardButton(text="Открыть заявку", callback_data=f"request-view:{match[1]}"),
-                        ]]) if match else None
-                        await send_telegram(bot, notice.owner, notice.message, reply_markup=keyboard)
-                except DeliveryFailure as exc:
-                    await asyncio.to_thread(
-                        queue.finish, notice, utc_now(), delivered=False,
-                        retry_after=exc.retry_after, permanent=exc.permanent,
-                    )
-                else:
-                    await asyncio.to_thread(queue.finish, notice, utc_now(), delivered=True)
-        except SQLAlchemyError:
-            logger.warning("Owner notifications temporarily unavailable")
+        # A manual decision can select and consume the next notification itself.
+        async with lock:
+            try:
+                notice = await asyncio.to_thread(queue.claim, utc_now())
+                if notice is not None:
+                    try:
+                        summary = notice.key.startswith(("sync-accepted:", "sync-horizon:"))
+                        batch = re.fullmatch(r"planner-review:([1-9][0-9]{0,18}):([1-9][0-9]{0,18})", notice.key)
+                        if batch:
+                            first = notice.review_item or int(batch[1])
+                            last = notice.review_item or int(batch[2])
+                            card = await asyncio.to_thread(reviews.notification, first, last,
+                                                           now=utc_now()) if reviews else None
+                            if card is not None:
+                                text, keyboard = review_notification(card)
+                                await send_telegram(bot, notice.owner, text, reply_markup=keyboard, protect_content=True)
+                        elif not summary:
+                            match = re.fullmatch(r"meeting-request:([1-9][0-9]*)", notice.key)
+                            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                                InlineKeyboardButton(text="Открыть заявку", callback_data=f"request-view:{match[1]}"),
+                            ]]) if match else None
+                            await send_telegram(bot, notice.owner, notice.message, reply_markup=keyboard)
+                    except DeliveryFailure as exc:
+                        await asyncio.to_thread(
+                            queue.finish, notice, utc_now(), delivered=False,
+                            retry_after=exc.retry_after, permanent=exc.permanent,
+                        )
+                    else:
+                        await asyncio.to_thread(queue.finish, notice, utc_now(), delivered=True)
+            except SQLAlchemyError:
+                logger.warning("Owner notifications temporarily unavailable")
         await asyncio.sleep(15)
 
 
@@ -194,6 +197,7 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
     queue = SummaryQueue(settings.database, config.owner, config.catch_up)
     sync_queue = SyncNotices(settings.database, config.owner)
     reviews = PlannerReviews(settings.database)
+    review_lock = asyncio.Lock()
 
     def unverified_years(window: Span) -> tuple[int, ...]:
         first = window.start.astimezone(MOSCOW).year
@@ -209,6 +213,7 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
             sync_reprocess=lambda: request_reprocess(settings.database),
             planner_reviews=reviews,
             activate_review=lambda item: activate_review(settings.database, item),
+            review_lock=review_lock,
             review_preview=lambda item, key: review_preview(settings.database, item, key),
             meeting_requests=MeetingRequests(
                 owner.engine, owner.work_calendar, min_minutes=settings.meeting_min_minutes,
@@ -218,7 +223,7 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
         async with Bot(config.token, session=AiohttpSession(timeout=20)) as bot:
             await register_menu(bot, config.owner)
             summaries = asyncio.create_task(summary_loop(bot, queue, owner, work_calendar))
-            notices = asyncio.create_task(sync_notice_loop(bot, sync_queue, reviews))
+            notices = asyncio.create_task(sync_notice_loop(bot, sync_queue, reviews, review_lock=review_lock))
             try:
                 await dispatcher.start_polling(
                     bot, allowed_updates=["message", "callback_query"],

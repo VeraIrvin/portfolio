@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { App } from '../src/App';
-import { addDays, addMonths, clockFormatter, dateKey, layoutOverlaps, midnight, monthDays, segments, timeRange, visualDate, weekStart, type CalendarData } from '../src/calendar';
+import { addDays, addMonths, clockFormatter, dateKey, midnight, monthDays, segments, timeRange, weekStart, type CalendarData } from '../src/calendar';
 
 const initial = '2028-02-28T20:30:00+03:00';
 function calendar(now = initial): CalendarData {
@@ -32,7 +32,6 @@ test('Moscow instants and midnight splitting do not use the device timezone', ()
   const instant = Date.parse('2027-12-31T21:00:01Z');
   expect(dateKey(instant)).toBe('2028-01-01');
   expect(clockFormatter.format(instant)).toBe('00:00:01');
-  expect(visualDate('2028-01-01', instant)).toBe('2027-12-31');
   const data = calendar();
   const first = segments(data, midnight('2028-02-29'), midnight('2028-03-01'), midnight('2028-02-28'));
   expect(first.map(item => timeRange(item, true))).toEqual(['10:15–11:00', '10:30–11:15', '23:30–24:00']);
@@ -49,26 +48,25 @@ test('true instants clip early-hour boundary segments and exclude the horizon en
       { start: '2028-04-01T00:00:00+03:00', end: '2028-04-01T00:30:00+03:00', label: 'Busy' as const, color: '#ceddeb' },
     ],
   };
-  const early = segments(data, midnight('2028-02-29') + 9 * 3_600_000, midnight('2028-03-01') + 3_600_000, Date.parse(data.server_now));
+  const early = segments(data, midnight('2028-03-01'), midnight('2028-03-02'), Date.parse(data.server_now));
   expect(early.map(item => timeRange(item))).toEqual(['00:15–00:45']);
-  const last = segments(data, midnight('2028-03-31') + 9 * 3_600_000, midnight('2028-04-01') + 3_600_000, Date.parse(data.server_now));
+  const last = segments(data, midnight('2028-03-31'), midnight('2028-04-01'), Date.parse(data.server_now));
   expect(last.map(item => timeRange(item, true))).toEqual(['23:45–24:00']);
 });
-test('overlap columns retain quarter-hour instants and release adjacent intervals', () => {
-  const items = [ { start: 15, end: 60, color: '#cccccc' }, { start: 30, end: 75, color: '#dddddd' }, { start: 75, end: 90, color: '#eeeeee' } ];
-  expect(layoutOverlaps(items).map(({ column, columns, start }) => [column, columns, start])).toEqual([[0, 2, 15], [1, 2, 30], [0, 1, 75]]);
-});
-test('selection survives mode switches and view is remembered', async () => {
+test('old week preference cannot replace month selection or month navigation', async () => {
+  localStorage.setItem('schedule-view', 'week');
   await mount();
-  expect(screen.getByRole('button', { name: 'Month', pressed: true })).not.toBeNull();
+  expect(screen.getByLabelText('Month calendar')).not.toBeNull();
+  expect(screen.queryByRole('button', { name: 'Week' })).toBeNull();
+  expect(screen.queryByRole('region', { name: /Week calendar/ })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Select Tuesday, 29 February 2028' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Week' }));
-  await act(async () => {});
+  fireEvent.click(screen.getByRole('button', { name: 'Next' })); await act(async () => {});
+  expect(screen.getByRole('heading', { name: 'March 2028' })).not.toBeNull();
+  expect(screen.getByRole('button', { name: 'Select Wednesday, 29 March 2028', pressed: true })).not.toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Previous' })); await act(async () => {});
   expect(screen.getByRole('button', { name: 'Select Tuesday, 29 February 2028', pressed: true })).not.toBeNull();
-  expect(localStorage.getItem('schedule-view')).toBe('week');
-  fireEvent.click(screen.getByRole('button', { name: 'Month' }));
-  await act(async () => {});
-  expect(screen.getByRole('button', { name: 'Select Tuesday, 29 February 2028', pressed: true })).not.toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Today' })); await act(async () => {});
+  expect(screen.getByRole('button', { name: 'Select Monday, 28 February 2028', pressed: true })).not.toBeNull();
 });
 test('navigation boundaries, inactive dates, Today and chronological month ranges', async () => {
   await mount();
@@ -109,14 +107,10 @@ test('server offset and month midnight expand the horizon without clock polling'
   expect(screen.getByRole('heading', { name: 'March 2028' })).not.toBeNull();
   expect(screen.getByText('00:00:00')).not.toBeNull();
 });
-test('early Monday belongs to previous Sunday visual column at range start', async () => {
+test('early Monday busy time stays on its actual month date at range start', async () => {
   const data = { ...calendar('2028-02-28T00:15:00+03:00'), busy: [{ start: '2028-02-28T00:15:00+03:00', end: '2028-02-28T00:45:00+03:00', label: 'Busy' as const, color: '#ceddeb' }] };
   await mount(data);
-  fireEvent.click(screen.getByRole('button', { name: 'Week' })); await act(async () => {});
-  expect(screen.getByRole('button', { name: 'Select Monday, 28 February 2028' }).getAttribute('aria-pressed')).toBe('true');
-  fireEvent.click(screen.getByRole('button', { name: 'Previous' })); await act(async () => {});
-  expect(screen.getByLabelText('Busy Monday, 28 February 2028 00:15–00:45')).not.toBeNull();
-  expect(screen.getByText('00:15–00:45 (+1 day)')).not.toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'Next' })); await act(async () => {});
-  expect(screen.getByRole('heading', { name: /Monday, 28 February 2028/ })).not.toBeNull();
+  const day = screen.getByRole('button', { name: 'Select Monday, 28 February 2028', pressed: true }).parentElement!;
+  expect(within(day).getByText('00:15–00:45')).not.toBeNull();
+  expect((screen.getByRole('button', { name: 'Previous' }) as HTMLButtonElement).disabled).toBe(true);
 });

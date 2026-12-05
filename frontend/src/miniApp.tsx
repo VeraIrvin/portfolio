@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { addDays, addMonths, dateKey, longDateFormatter, midnight, monthDays, monthFormatter, timeRange, weekStart } from './calendar';
+import { addDays, addMonths, dateKey, longDateFormatter, midnight, monthDays, monthFormatter, timeRange } from './calendar';
 import { exchange, MiniSession } from './miniApi';
 import { ActionEditor, localInput, type Action, type EditorSeed } from './miniEditor';
 
@@ -42,7 +42,6 @@ function Confirm({ confirmation, busy, onClose, onConfirm }: { confirmation: Con
   </dialog>;
 }
 function OwnerWorkspace({ session }: { session: MiniSession }) {
-  const [view, setView] = useState<'month' | 'week'>('month');
   const [date, setDate] = useState(() => dateKey(Date.now()));
   const [calendar, setCalendar] = useState<Calendar | null>(null);
   const [pending, setPending] = useState<Pending[]>([]);
@@ -64,7 +63,7 @@ function OwnerWorkspace({ session }: { session: MiniSession }) {
   useEffect(() => {
     let active = true; setLoading(true); setCalendar(null); setPending([]); setRequests([]); setSync(''); setError('');
     void Promise.all([
-      session.request<Calendar>(`/calendar?view=${view}&date=${date}`),
+      session.request<Calendar>(`/calendar?date=${date}`),
       session.request<{ items: Pending[] }>(`/pending?page=${pendingPage}`),
       session.request<{ items: Request[] }>(`/requests?page=${requestsPage}`),
       session.request<{ status: unknown }>('/sync-status'),
@@ -74,7 +73,7 @@ function OwnerWorkspace({ session }: { session: MiniSession }) {
       setSync(typeof state.status === 'string' ? state.status : JSON.stringify(state.status, null, 2));
     }).catch(() => { if (active) setError('Private schedule unavailable. Refresh to try again.'); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [session, date, view, pendingPage, requestsPage, revision]);
+  }, [session, date, pendingPage, requestsPage, revision]);
   useEffect(() => {
     const refresh = () => setRevision(value => value + 1);
     window.addEventListener('focus', refresh); return () => window.removeEventListener('focus', refresh);
@@ -99,15 +98,15 @@ function OwnerWorkspace({ session }: { session: MiniSession }) {
     editor.current?.focus();
   };
   const editEntry = (entry: Entry) => edit({ name: 'move', ref: entry.ref, title: entry.title, category: entry.category, start: localInput(entry.timing.start), end: localInput(entry.timing.end) });
-  const days = view === 'month' ? monthDays(date) : Array.from({ length: 7 }, (_, index) => addDays(weekStart(date), index));
-  const navigate = (direction: number) => setDate(value => view === 'month' ? addMonths(value, direction) : addDays(value, direction * 7));
+  const days = monthDays(date);
+  const navigate = (direction: number) => setDate(value => addMonths(value, direction));
   return <main className="schedule mini"><header className="page-header"><h1>Private schedule</h1><span>Owner · Moscow UTC+3</span></header>
     <div className="mini-actions"><button onClick={() => setRevision(value => value + 1)} disabled={busy || loading}>Refresh</button><button onClick={() => setConfirmation({ text: 'Undo the latest owner change. Review the refreshed calendar afterwards.', apply: () => session.request('/actions/undo', {}) })} disabled={busy}>Undo latest change</button></div>
     {message && <p role="status">{message}</p>}{error && <p role="alert" className="request-error">{error}</p>}{loading && <p role="status">Loading private schedule…</p>}
     {counterMessage && <label>Counterproposal message (copy and send manually)<textarea readOnly value={counterMessage} rows={4} /></label>}
-    <section aria-label="Private calendar"><div className="toolbar"><div className="view-switch"><button aria-pressed={view === 'month'} onClick={() => setView('month')}>Month</button><button aria-pressed={view === 'week'} onClick={() => setView('week')}>Week</button></div><h2>{view === 'month' ? monthFormatter.format(midnight(date)) : `Week of ${weekStart(date)}`}</h2><nav aria-label="Calendar dates"><button aria-label="Previous period" onClick={() => navigate(-1)}>←</button><button onClick={() => setDate(dateKey(Date.now()))}>Today</button><button aria-label="Next period" onClick={() => navigate(1)}>→</button></nav><label>Date<input type="date" value={date} onChange={event => { if (event.target.value) setDate(event.target.value); }} /></label></div>
-      {calendar && <><div className={`mini-calendar ${view}`}>
-        {days.map(day => <section key={day} className="mini-day" aria-label={longDateFormatter.format(midnight(day))}><h3><button onClick={() => { setDate(day); setView('week'); }}>{day}</button></h3>
+    <section aria-label="Private calendar"><div className="toolbar"><h2>{monthFormatter.format(midnight(date))}</h2><nav aria-label="Calendar dates"><button aria-label="Previous month" onClick={() => navigate(-1)}>←</button><button onClick={() => setDate(dateKey(Date.now()))}>Today</button><button aria-label="Next month" onClick={() => navigate(1)}>→</button></nav><label>Date<input type="date" value={date} onChange={event => { if (event.target.value) setDate(event.target.value); }} /></label></div>
+      {calendar && <><div className="mini-calendar">
+        {days.map(day => <section key={day} className="mini-day" aria-label={longDateFormatter.format(midnight(day))}><h3><button aria-pressed={day === date} onClick={() => setDate(day)}>{day}</button></h3>
           {calendar.vacations?.includes(day) && <p>Vacation</p>}
           {calendar.entries.filter(entry => Date.parse(entry.timing.start) < midnight(addDays(day, 1)) && Date.parse(entry.timing.end) > midnight(day)).map(entry => <article className="mini-event" key={entry.ref}><button onClick={() => editEntry(entry)}>{entry.title}</button><p>{entry.category} · {entry.blocking ? 'Blocking' : 'Informational'}</p><p>{interval(entry.timing)}</p><button onClick={() => preview({ name: 'cancel', ref: entry.ref })} disabled={busy}>Cancel occurrence</button></article>)}
         </section>)}

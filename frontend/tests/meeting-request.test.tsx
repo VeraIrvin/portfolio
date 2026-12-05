@@ -32,10 +32,9 @@ afterEach(() => {
     else Reflect.deleteProperty(HTMLDialogElement.prototype, key);
   }
 });
-async function openForm(view: 'Month' | 'Week' = 'Month') {
+async function openForm() {
   render(<App />); await act(async () => {});
   fireEvent.click(screen.getByRole('button', { name: 'Select Tuesday, 29 February 2028' }));
-  if (view === 'Week') { fireEvent.click(screen.getByRole('button', { name: /^Week$/ })); await act(async () => {}); }
   screen.getByRole('button', { name: 'Propose a meeting' }).focus();
   fireEvent.click(screen.getByRole('button', { name: 'Propose a meeting' }));
   fireEvent.change(screen.getByLabelText('Name', { exact: true }), { target: { value: '  Synthetic   Guest  ' } });
@@ -44,8 +43,8 @@ async function openForm(view: 'Month' | 'Week' = 'Month') {
 function change(label: string, value: string) { fireEvent.change(screen.getByLabelText(label, { exact: true }), { target: { value } }); }
 async function send() { fireEvent.click(screen.getByRole('button', { name: 'Send request' })); await act(async () => {}); }
 
-test('Week offers keyboard-friendly free intervals, exact minute entry and explicit next-day duration', async () => {
-  await openForm('Week');
+test('Month offers keyboard-friendly free intervals, exact minute entry and explicit next-day duration', async () => {
+  await openForm();
   expect((screen.getByLabelText('Date') as HTMLInputElement).value).toBe('2028-02-29');
   fireEvent.change(screen.getByLabelText('Available intervals'), { target: { value: '1' } });
   expect((screen.getByLabelText('Start time') as HTMLInputElement).value).toBe('09:00');

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-test('mobile Week form is keyboard accessible and retries safely without storing guest data', async ({ page }) => {
+test('mobile Month form is keyboard accessible and retries safely without storing guest data', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const now = '2028-02-28T12:00:00+03:00';
   await page.clock.setFixedTime(new Date(now));
@@ -14,8 +14,8 @@ test('mobile Week form is keyboard accessible and retries safely without storing
     await route.fulfill({ status: attempts.length < 3 ? 503 : 201, json: attempts.length < 3 ? { detail: 'SYNTHETIC-INTERNAL-DETAIL' } : { message: 'Request sent. This is not a confirmed meeting.' } });
   });
   await page.goto('/schedule/');
-  await page.getByRole('button', { name: 'Select Tuesday, 29 February 2028' }).click();
-  await page.getByRole('button', { name: 'Week', exact: true }).click();
+  await page.getByRole('button', { name: 'Select Tuesday, 29 February 2028' }).focus();
+  await page.keyboard.press('Enter');
   const opener = page.getByRole('button', { name: 'Propose a meeting' });
   await opener.focus(); await page.keyboard.press('Enter');
   const dialog = page.getByRole('dialog', { name: 'Propose a meeting' });

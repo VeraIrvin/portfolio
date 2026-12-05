@@ -27,7 +27,7 @@ from app.owner_types import (
 )
 
 HELP = """Время — московское. Новые события с точными датами и временем добавляются сразу; переносы и удаления требуют подтверждения.
-/today /week /month — расписание с ID
+/today /month — расписание с ID
 /free [YYYY-MM-DD YYYY-MM-DD] [минуты] — свободное время
 /add "Название" YYYY-MM-DD HH:MM HH:MM [CATEGORY]
 /edit ID YYYY-MM-DD HH:MM HH:MM [CATEGORY] [title="Новое название"]
@@ -235,7 +235,7 @@ def _parse(text: str, now: datetime, categories: tuple[OwnerCategory, ...], entr
     if command == "/add" and not (len(args) >= 4 and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?", args[2])):
         return _parse(text.partition(" ")[2], now, categories, entries)
     if command.startswith("/"):
-        if command in {"/start", "/help", "/today", "/week", "/month", "/link", "/mini"}:
+        if command in {"/start", "/help", "/today", "/month", "/link", "/mini"}:
             return Parsed(query=(command[1:],))
         if command in {"/pending", "/sync", "/requests"}:
             return Parsed(query=(command[1:], *args[1:]))

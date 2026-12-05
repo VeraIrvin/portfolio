@@ -26,6 +26,7 @@ from app.planner_reconcile import (
     objects,
     pending,
     resolve_pending,
+    reviewed_occurrence,
 )
 
 
@@ -67,17 +68,17 @@ class MissingReviewTime(OwnerError):
         self.title, self.day, self.start, self.end = title, day, start, end
 
     def complete(self, reply: str) -> str | None:
-        match = re.fullmatch(r'(?:в\s+)?([01]?[0-9]|2[0-3]):([0-5][0-9])[.!]?', reply.strip(), re.I)
+        match = re.fullmatch(r'(?:в\s+)?([01]?[0-9]|2[0-3])(?::([0-5][0-9]))?[.!]?', reply.strip(), re.I)
         if match is None:
             return None
-        clock = time(int(match[1]), int(match[2]))
+        clock = time(int(match[1]), int(match[2] or 0))
         value = f'{self.title} {self.day} {self.start or clock:%H:%M}–{self.end or clock:%H:%M}'
         return value
 
 
 _END_ONLY = re.compile(
     r'(?:(?P<title>.+?)\s+)?(?:закончится|заканчивается|окончание|конец|до)'
-    r'\s*(?:в\s+|[:–—]\s*)?(?P<hour>[01]?[0-9]|2[0-3]):(?P<minute>[0-5][0-9])[.!]?', re.I)
+    r'\s*(?:в\s+|[:–—]\s*)?(?P<hour>[01]?[0-9]|2[0-3])(?::(?P<minute>[0-5][0-9]))?[.!]?', re.I)
 
 
 _LABELED_REVIEW = re.compile(
@@ -85,14 +86,30 @@ _LABELED_REVIEW = re.compile(
     r'(?:время\s+начала|начало)\s*[-:–—]?\s*(?:в\s+)?(?P<start>(?:[01]?\d|2[0-3]):[0-5]\d)'
     r'\s*[,;\n]\s*(?:время\s+окончания|окончание|конец)\s*[-:–—]?\s*(?:в\s+)?'
     r'(?P<end>(?:[01]?\d|2[0-3]):[0-5]\d)\s*[.!]?\s*', re.I)
+_TITLE_LINE = re.compile(r'(?:категория|название)\s*[-:–—]\s*(.+)', re.I)
+
+
+def _review_parts(text: str) -> tuple[str | None, str]:
+    title = None
+    details = []
+    for line in text.splitlines():
+        if match := _TITLE_LINE.fullmatch(line.strip()):
+            title = match[1]
+        else:
+            details.append(line)
+    return title, '\n'.join(details).strip()
 
 
 def labeled_review_text(text: str) -> str | None:
-    """Normalize a complete labeled correction without changing its card date."""
-    match = _LABELED_REVIEW.fullmatch(text)
-    if match is None:
-        return None
-    return f"{match['title'] or ''} {match['start']}–{match['end']}".strip()
+    """Recognize a time correction with optional labeled title, in either order."""
+    if match := _LABELED_REVIEW.fullmatch(text):
+        return f"{match['title'] or ''} {match['start']}–{match['end']}".strip()
+    title, details = _review_parts(text)
+    if match := _LABELED_REVIEW.fullmatch(details):
+        return f"{title or match['title'] or ''} {match['start']}–{match['end']}".strip()
+    if _END_ONLY.fullmatch(details):
+        return text
+    return None
 
 
 _EDITABLE = frozenset({
@@ -107,13 +124,13 @@ _REASONS = {
     'missing_time': 'Укажите точное время события.',
     'missing_or_ambiguous_time': 'Укажите точное время события.',
     'missing_duration': 'Укажите время начала и окончания.',
-    'missing_travel_buffer': 'Проверьте категорию и время события.',
-    'unknown_or_ambiguous_category': 'Уточните категорию и время события.',
-    'ocr_partial': 'Распознана только часть события. Уточните категорию и время.',
-    'ocr_complete': 'Проверьте распознанную категорию и время.',
-    'native_review_complete': 'Проверьте категорию и время в планере.',
-    'manual_import': 'Проверьте категорию и время импортированного события.',
-    'unresolved_native_note': 'В ячейке есть запись. Уточните категорию и время события.',
+    'missing_travel_buffer': 'Проверьте время события.',
+    'unknown_or_ambiguous_category': 'Проверьте время события.',
+    'ocr_partial': 'Распознана только часть события. Проверьте время.',
+    'ocr_complete': 'Проверьте распознанное время.',
+    'native_review_complete': 'Проверьте время в планере.',
+    'manual_import': 'Проверьте время импортированного события.',
+    'unresolved_native_note': 'В ячейке есть запись без точного времени.',
     'regular_requires_edit': 'Регулярное событие измените вручную.',
     'unsupported_instruction': 'Перенос, отмену или повторение задайте вручную.',
     'travel_or_vacation': 'Поездку или отпуск задайте вручную.',
@@ -200,9 +217,6 @@ def _card(connection, row, categories, catalog):
                 and (row.kind in ('add', 'ocr_add', 'import_add') or
                      (row.kind == 'review' and reason in _EDITABLE))
                 and (reason is None or reason in _EDITABLE) and len(day) == 10)
-    if category is not None and connection.execute(select(routines.c.key).where(
-            routines.c.category_id == category.id).limit(1)).first():
-        editable = False
     if (row.kind in ('add', 'ocr_add', 'import_add') and category is not None
             and proposal.get('category_id') == category.id and proposal.get('title') == category.name
             and valid_time):
@@ -305,6 +319,7 @@ class PlannerReviews:
             raise OwnerError('Это предложение нельзя исправить как новое событие.')
         day = date.fromisoformat(card.date)
         text = labeled_review_text(text) or text
+        preferred_title, text = _review_parts(text)
         parts = [part.strip() for part in text.split('|')] if isinstance(text, str) else []
         legacy = len(parts) > 1
         if legacy:
@@ -315,9 +330,9 @@ class PlannerReviews:
             title = parts[0]
             start_clock, end_clock = map(time.fromisoformat, parts[1:3])
         elif ends := _END_ONLY.fullmatch(text.strip()):
-            title = card.title or ends['title'] or 'Событие'
+            title = card.title or ends['title'] or ''
             start_clock = card.start.timetz().replace(tzinfo=None) if card.start else None
-            end_clock = time(int(ends['hour']), int(ends['minute']))
+            end_clock = time(int(ends['hour']), int(ends['minute'] or 0))
         elif move := re.fullmatch(r'перенеси(?:те)? (?:на|в) ([01]?[0-9]|2[0-3]):([0-5][0-9])', text.strip(), re.I):
             title = card.title or ''
             start_clock = time(int(move[1]), int(move[2]))
@@ -348,15 +363,14 @@ class PlannerReviews:
                     and not any(fields.title.casefold() == name.casefold()
                                 for item in catalog for name in (item['key'], item['name'], *item['aliases']))):
                 raise OwnerError('Напишите, что поменять. Например: «закончится в 21:30».')
+        title = preferred_title or title
+        title = title.strip()
         label = ' '.join(title.casefold().split())
         matches = [item for item in catalog if label in {
             ' '.join(value.casefold().split()) for value in (item['key'], item['name'], *item['aliases'])}]
-        if not label:
-            raise OwnerError('Как назвать событие?')
+        title = title or 'Событие'
         if len(title) > 256:
             raise OwnerError('Сократите название события до 256 символов.')
-        if len(matches) > 1 or (legacy and not matches):
-            raise OwnerError('Укажите точную категорию или однозначный псевдоним.')
         if start_clock is None and end_clock is None:
             raise OwnerError('Укажите время события.')
         if start_clock is None or end_clock is None:
@@ -364,7 +378,7 @@ class PlannerReviews:
         start, end = [datetime.combine(day, value, MOSCOW) for value in (start_clock, end_clock)]
         if end <= start:
             raise OwnerError('Окончание должно быть позже начала в тот же день.')
-        defaults = matches[0] if matches else None
+        defaults = matches[0] if len(matches) == 1 else None
         category = categories[defaults['key']] if defaults else None
         before = after = 0
         title = category.name if category else title
@@ -373,7 +387,17 @@ class PlannerReviews:
                         start=start.isoformat(), end=end.isoformat(), before=before, after=after,
                         defaults=_defaults(defaults) if defaults else None)
         if category is not None:
-            safe = _guard(connection, row, proposal, category, strict=True)
+            occurrence = reviewed_occurrence(connection, proposal, card.start)
+            if occurrence is not None:
+                target, existing = occurrence
+                if _owner_override(connection, target) and existing.end != end:
+                    raise OwnerError('Это вхождение уже изменено вручную; время не перезаписано.')
+                proposal['occurrence'] = target
+                proposal['occurrence_unchanged'] = existing.end == end
+                proposal['occurrence_snapshot'] = _snapshot(connection, target)
+                safe = True
+            else:
+                safe = _guard(connection, row, proposal, category, strict=True)
         else:
             midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
             safe = connection.execute(select(events.c.id).where(

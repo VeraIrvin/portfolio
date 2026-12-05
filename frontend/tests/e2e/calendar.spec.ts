@@ -12,21 +12,22 @@ async function syntheticCalendar(page: Page, instant = now) {
     ],
   } }));
   await page.goto('/schedule/');
-  await expect(page.getByRole('button', { name: 'Month', exact: true })).toBeVisible();
+  await expect(page.getByLabel('Month calendar')).toBeVisible();
 }
 
-test('selects and remembers modes, respects horizon and splits midnight by calendar date', async ({ page }) => {
+test('ignores old week preference, navigates months and splits midnight by calendar date', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('schedule-view', 'week'));
   await syntheticCalendar(page);
   await expect(page.getByRole('button', { name: 'Previous', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Select Sunday, 27 February 2028' })).toHaveCount(0);
   await page.getByRole('button', { name: 'Select Tuesday, 29 February 2028' }).click();
   await expect(page.getByText('23:30–24:00', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: 'Week', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Select Tuesday, 29 February 2028' })).toHaveAttribute('aria-pressed', 'true');
-  await page.reload();
-  await expect(page.getByRole('button', { name: 'Week', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await page.getByRole('button', { name: 'Month', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Week', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: /Week calendar/ })).toHaveCount(0);
   await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'March 2028' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Select Wednesday, 29 March 2028' })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByText('00:00–00:30', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Next', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Next', exact: true })).toBeDisabled();
@@ -35,7 +36,7 @@ test('selects and remembers modes, respects horizon and splits midnight by calen
   await expect(page.locator('body')).not.toContainText('SYNTHETIC-NOT-PUBLIC');
 });
 
-test('keeps Monday selected but exposes the previous column for its real 00:00–01:00 interval', async ({ page }) => {
+test('keeps early Monday busy time on its actual month date', async ({ page }) => {
   const instant = '2028-01-03T00:15:00+03:00';
   await page.clock.setFixedTime(new Date(instant));
   await page.route('**/schedule/api/public/calendar', route => route.fulfill({ json: {
@@ -43,46 +44,31 @@ test('keeps Monday selected but exposes the previous column for its real 00:00�
     busy: [{ start: instant, end: '2028-01-03T00:45:00+03:00', label: 'Busy', color: '#ceddeb' }],
   } }));
   await page.goto('/schedule/');
-  await page.getByRole('button', { name: 'Week', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Select Monday, 3 January 2028' })).toHaveAttribute('aria-pressed', 'true');
-  await page.getByRole('button', { name: 'Previous', exact: true }).click();
-  await expect(page.getByRole('group', { name: 'Busy Monday, 3 January 2028 00:15–00:45' })).toBeVisible();
+  const day = page.getByRole('button', { name: 'Select Monday, 3 January 2028' }).locator('..');
+  await expect(day.getByText('00:15–00:45', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Previous', exact: true })).toBeDisabled();
 });
 
-test('opening a mobile week starts at the selected day, not the empty past columns', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await syntheticCalendar(page, '2028-03-02T09:00:00+03:00');
-  await page.getByRole('button', { name: 'Week', exact: true }).click();
-  const selected = page.getByRole('button', { name: 'Select Thursday, 2 March 2028' });
-  await expect(selected).toBeInViewport();
-  const region = page.getByRole('region', { name: /Week calendar/ });
-  expect(await region.evaluate(element => element.scrollLeft)).toBeGreaterThan(300);
-});
-
-test('mobile week scrolls horizontally with sticky axis and separate quarter-hour overlaps', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await syntheticCalendar(page);
-  await page.getByRole('button', { name: 'Week', exact: true }).click();
-  const first = page.getByLabel('Busy Tuesday, 29 February 2028 10:15–11:00', { exact: true });
-  const second = page.getByLabel('Busy Tuesday, 29 February 2028 10:30–11:15', { exact: true });
-  const a = (await first.boundingBox())!;
-  const b = (await second.boundingBox())!;
-  expect(b.y - a.y).toBeCloseTo(15, 0);
-  expect(a.x + a.width).toBeLessThanOrEqual(b.x + 1);
-  expect(a.height).toBeCloseTo(45, 0);
-  const region = page.getByRole('region', { name: 'Week calendar, scroll horizontally for more days' });
-  await region.focus();
-  await region.press('End');
-  await region.evaluate(element => { element.scrollLeft = element.scrollWidth; });
-  await expect.poll(() => region.evaluate(element => element.scrollLeft)).toBeGreaterThan(300);
-  const axis = page.locator('.time-axis');
-  const axisBox = (await axis.boundingBox())!;
-  const regionBox = (await region.boundingBox())!;
-  expect(axisBox.x).toBeCloseTo(regionBox.x, 0);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-  await expect(axis).toContainText('00:00 +1 day');
-  await expect(axis).toContainText('01:00 +1 day');
+test.describe('touch calendar', () => {
+  test.use({ hasTouch: true });
+  test('mobile month supports touch selection, meeting requests and navigation without horizontal overflow', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await syntheticCalendar(page);
+    const selected = page.getByRole('button', { name: 'Select Tuesday, 29 February 2028' });
+    await selected.tap();
+    await expect(selected).toHaveAttribute('aria-pressed', 'true');
+    await page.getByRole('button', { name: 'Propose a meeting' }).tap();
+    await expect(page.getByRole('dialog', { name: 'Propose a meeting' })).toBeVisible();
+    await expect(page.getByLabel('Date', { exact: true })).toHaveValue('2028-02-29');
+    await page.getByRole('button', { name: 'Close meeting form' }).tap();
+    await page.getByRole('button', { name: 'Next', exact: true }).tap();
+    await expect(page.getByRole('heading', { name: 'March 2028' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Select Wednesday, 29 March 2028' })).toHaveAttribute('aria-pressed', 'true');
+    await page.getByRole('button', { name: 'Today', exact: true }).tap();
+    await expect(page.getByRole('button', { name: 'Select Monday, 28 February 2028' })).toHaveAttribute('aria-pressed', 'true');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  });
 });
 
 for (const timezoneId of ['Europe/Amsterdam', 'America/New_York', 'Asia/Tokyo']) {

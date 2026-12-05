@@ -46,7 +46,7 @@ def test_native_command_menu_is_registered_for_owner_chat_only():
     asyncio.run(register_menu(bot, 42))
     command_call = bot.set_my_commands.await_args
     assert command_call.kwargs["scope"].chat_id == 42
-    assert {item.command for item in command_call.args[0]} >= {"pending", "add", "today", "mini"}
+    assert [item.command for item in command_call.args[0]] == ["mini", "pending", "add", "today", "requests", "menu"]
     assert bot.set_chat_menu_button.await_args.kwargs["chat_id"] == 42
 
 

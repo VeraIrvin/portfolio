@@ -18,6 +18,7 @@
 .mini-calendar { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 1px; border: 1px solid #dedede; background: #dedede; }
 .mini-day { background: white; padding: 8px; min-width: 0; overflow-wrap: anywhere; }
 .mini-day h3 button { padding: 4px; font-size: 12px; width: 100%; }
+.mini-day h3 button[aria-pressed="true"] { background: #242424; color: white; border-color: #242424; }
 .mini-event { background: #f3f5f6; border-left: 3px solid #737373; margin: 12px 0; padding: 6px; font-size: 12px; }
 .mini-event button { font-size: 12px; overflow-wrap: anywhere; max-width: 100%; }
 .mini-event p { margin: 6px 0; }

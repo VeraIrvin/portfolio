@@ -368,6 +368,7 @@ def test_app_changes_are_eligible(path):
 @pytest.mark.parametrize('path', [
     'docs/deployment.md', 'backend/tests/test_app.py', 'frontend/src/app.test.tsx',
     'frontend/e2e/login.ts', 'infra/test-release.sh',
+    'ROADMAP.md', 'SPEC.md',
 ])
 def test_app_docs_and_tests_do_not_deploy(path):
     assert not sender.check_compare(comparison([{'filename': path}]), BASELINE, REVISION, 'app')
@@ -375,6 +376,7 @@ def test_app_docs_and_tests_do_not_deploy(path):
 
 @pytest.mark.parametrize('path', [
     '.github/workflows/ci.yml', '.github/workflows/other.yml', 'infra/../secrets',
+    'Schedule_Codex_SPEC_v1.1.md', 'private-input/synthetic.pdf',
 ])
 def test_app_workflows_and_traversal_require_review(path):
     with pytest.raises(sender.ReleaseError):

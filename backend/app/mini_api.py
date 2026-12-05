@@ -288,14 +288,11 @@ def mini_router(settings: Settings, owner: OwnerService, meetings: MeetingReques
         return submit_code(settings.database, body["id"], body["code"])
 
     @router.get("/calendar")
-    def calendar(view: Literal["month", "week"] = "month", date: Day | None = None):
+    def calendar(date: Day | None = None):
+        # Legacy view query parameters are ignored: the owner calendar is month-only.
         selected = date or owner.clock().astimezone(MOSCOW).date()
-        if view == "week":
-            first = selected - timedelta(days=selected.weekday())
-            last = first + timedelta(days=7)
-        else:
-            first = selected.replace(day=1)
-            last = (first + timedelta(days=32)).replace(day=1)
+        first = selected.replace(day=1)
+        last = (first + timedelta(days=32)).replace(day=1)
         window = Span(local_at(first), local_at(last))
         snapshot = owner.calendar_snapshot(window)
         for kind in ("entries", "trips"):
@@ -315,7 +312,7 @@ def mini_router(settings: Settings, owner: OwnerService, meetings: MeetingReques
             for item in snapshot["exceptions"]
         ]
         return {
-            "date": selected, "view": view, "start": local_at(first), "end": local_at(last),
+            "date": selected, "view": "month", "start": local_at(first), "end": local_at(last),
             **snapshot,
         }
 

@@ -27,7 +27,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.calendar_domain import MOSCOW, Span, local_at
 from app.meeting_requests import MeetingError
-from app.owner_text import HELP, Parsed, event_text, pages, parse
+from app.owner_text import HELP, TIME_INTERVAL_PATTERN, Parsed, event_text, pages, parse
 from app.owner_types import AddEvent, AddEvents, OwnerError
 from app.planner_review import MissingReviewTime, labeled_review_text
 
@@ -66,9 +66,9 @@ class _CounterDraft:
 class _PrivateOwner(BaseMiddleware):
     """Guard the Update root, including unregistered and forged update types."""
 
-    def __init__(self, owner_id: int):
+    def __init__(self, owner_id: int, lock: asyncio.Lock | None = None):
         self.owner_id = owner_id
-        self.lock = asyncio.Lock()
+        self.lock = lock if lock is not None else asyncio.Lock()
 
     async def __call__(self, handler, event: Update, data: dict):
         if event.message is not None:
@@ -130,6 +130,7 @@ def build_dispatcher(
     planner_reviews: PlannerReviews | None = None,
     review_preview: Callable[[int, str], bytes | None] | None = None,
     activate_review: Callable[[int], None] | None = None,
+    review_lock: asyncio.Lock | None = None,
 ) -> Dispatcher:
     """Build an owner-only dispatcher with version-bound review actions.
 
@@ -138,7 +139,7 @@ def build_dispatcher(
     corrections. Services atomically revalidate every mutation against current state.
     """
     dispatcher = Dispatcher()
-    dispatcher.update.outer_middleware(_PrivateOwner(owner_id))
+    dispatcher.update.outer_middleware(_PrivateOwner(owner_id, review_lock))
     pending: dict[str, _Pending] = {}
     editing: _ReviewEdit | None = None
     offered: _ReviewEdit | None = None
@@ -172,18 +173,18 @@ def build_dispatcher(
                                  link_preview_options=LinkPreviewOptions(is_disabled=True))
 
     def menu_buttons() -> list[InlineKeyboardButton]:
-        controls = [
+        controls = mini_buttons() or []
+        controls.extend(
             InlineKeyboardButton(text=label, callback_data="menu:" + command)
             for label, command in (
-                ("Сегодня", "today"), ("Неделя", "week"), ("Добавить", "add"),
-                ("Проверить расписание", "pending"), ("Заявки", "requests"),
+                ("Проверить расписание", "pending"), ("Добавить", "add"),
+                ("Сегодня", "today"), ("Заявки", "requests"),
                 ("Синхронизация и помощь", "more"),
             )
-        ]
-        controls.extend(mini_buttons() or [InlineKeyboardButton(text="Mini App", callback_data="menu:mini")])
+        )
         return controls
 
-    async def show_review(message: Message):
+    async def show_review(message: Message, *, report_empty: bool = True):
         if planner_reviews is None:
             await send(message, "Проверка расписания временно недоступна.")
             return
@@ -192,13 +193,16 @@ def build_dispatcher(
             if card is not None:
                 await review_card(message, card)
                 return
-        await send(message, "Нет ожидающих предложений.")
+        if report_empty:
+            await send(message, "Нет ожидающих предложений.")
+
+    async def review_result(message: Message, result: str):
+        await send(message, result, protect=True)
+        await show_review(message, report_empty=False)
 
     async def review_card(message: Message, card: ReviewCard):
         nonlocal offered, counter
         counter = None
-        if activate_review is not None and (card.action is not None or card.can_edit):
-            await asyncio.to_thread(activate_review, card.id)
         caption, keyboard = review_notification(card)
         image = (await asyncio.to_thread(review_preview, card.id, card.key)
                  if card.can_preview and review_preview is not None else None)
@@ -209,6 +213,8 @@ def build_dispatcher(
             shown = await message.answer(caption, parse_mode=None, reply_markup=keyboard, protect_content=True)
         offered = (_ReviewEdit(monotonic() + 300, card.id, card.key, shown if isinstance(shown, Message) else None)
                    if card.can_edit or card.action else None)
+        if activate_review is not None and offered is not None:
+            await asyncio.to_thread(activate_review, card.id)
 
     async def close_buttons(message: Message | None):
         if (message is not None and message.reply_markup is not None and message.from_user is not None
@@ -229,10 +235,7 @@ def build_dispatcher(
     def window(kind: str) -> Span:
         now = clock().astimezone(MOSCOW)
         first = now.date()
-        if kind == "week":
-            first -= timedelta(days=first.weekday())
-            last = first + timedelta(days=7)
-        elif kind == "month":
+        if kind == "month":
             first = first.replace(day=1)
             last = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
         else:
@@ -341,7 +344,7 @@ def build_dispatcher(
                 raise OwnerError("Откройте /pending и выберите действие в карточке.")
         elif kind in {"pending", "sync"}:
             await send(message, "Эта функция ещё не подключена на текущем этапе. /help — доступные команды.")
-        elif kind in {"today", "week", "month"}:
+        elif kind in {"today", "month"}:
             chosen = window(kind)
             entries = await asyncio.to_thread(service.snapshot, chosen)
             lines = ["Расписание, Москва:"]
@@ -357,7 +360,9 @@ def build_dispatcher(
                 lines.append("В этом диапазоне событий нет.")
             await send(message, "\n\n".join(lines))
         elif kind == "free":
-            chosen, minutes, evening = window("week"), 30, False
+            today = clock().astimezone(MOSCOW).date()
+            monday = today - timedelta(days=today.weekday())
+            chosen, minutes, evening = Span(local_at(monday), local_at(monday + timedelta(days=7))), 30, False
             if len(values) == 2:
                 minutes = int(values[1])
             elif len(values) in {3, 4}:
@@ -423,12 +428,17 @@ def build_dispatcher(
     async def text(message: Message, value: str):
         nonlocal editing, offered, counter
         value = value.strip()
+        intent = value.casefold().rstrip(".!")
+        decision = "approve" if intent in {"подтверждаю", "всё верно", "все верно"} else (
+            "delete" if intent in {"удали событие", "удалить событие", "отмени событие"} else None)
         if value.startswith("/"):
             editing = offered = counter = None
         elif editing is None and offered is not None and offered.expires > monotonic():
             reply = message.reply_to_message
-            if labeled_review_text(value) is not None or (reply is not None and offered.message is not None
-                                                          and reply.message_id == offered.message.message_id):
+            if (decision is not None or labeled_review_text(value) is not None
+                    or re.fullmatch(TIME_INTERVAL_PATTERN, value, re.I)
+                    or (reply is not None and offered.message is not None
+                        and reply.message_id == offered.message.message_id)):
                 editing = offered
         if editing is not None:
             draft = editing
@@ -440,12 +450,9 @@ def build_dispatcher(
                 completed = draft.missing.complete(value)
                 if completed is not None:
                     value = completed
-                elif value.count(":") < 2:
+                elif decision is None and labeled_review_text(value) is None and value.count(":") < 2:
                     return
             item, key = draft.item, draft.key
-            intent = value.casefold().rstrip(".!")
-            decision = "approve" if intent in {"подтверждаю", "всё верно", "все верно"} else (
-                "delete" if intent in {"удали событие", "удалить событие", "отмени событие"} else None)
             try:
                 if decision is not None:
                     card = await asyncio.to_thread(planner_reviews.card, item)
@@ -463,7 +470,7 @@ def build_dispatcher(
                 return
             editing = offered = None
             await close_buttons(draft.message)
-            await send(message, result, protect=True)
+            await review_result(message, result)
             return
         if counter is not None and meeting_requests is not None:
             draft = counter
@@ -541,7 +548,7 @@ def build_dispatcher(
                     InlineKeyboardButton(text=label, callback_data="menu:" + value)
                     for label, value in (("Состояние синхронизации", "sync"), ("Помощь", "help"), ("Главное меню", "menu"))
                 ])
-            elif command in {"today", "week", "pending", "requests", "mini", "sync", "help", "menu"}:
+            elif command in {"today", "pending", "requests", "mini", "sync", "help", "menu"}:
                 await handle_message(message.model_copy(update={"text": "/" + command}))
             return
         if match := re.fullmatch(r"review:(clarify|dismiss|approve|view|photo|next|defer):([1-9][0-9]{0,18}):([0-9a-f]{16})", payload):
@@ -560,7 +567,7 @@ def build_dispatcher(
                     if offered is not None and offered.item == card.id:
                         offered = None
                     await close_buttons(message)
-                    await send(message, result, protect=True)
+                    await review_result(message, result)
                 elif match[1] != "clarify":
                     await close_buttons(message)
                     await review_card(message, card)
@@ -599,7 +606,7 @@ def build_dispatcher(
                 del pending[token]
         try:
             if value.kind == "review-decide" and planner_reviews is not None:
-                await send(message, await asyncio.to_thread(planner_reviews.decide, *value.value))
+                await review_result(message, await asyncio.to_thread(planner_reviews.decide, *value.value))
             elif value.kind == "request-confirm" and meeting_requests is not None:
                 item_id, decision, version = value.value
                 item = await asyncio.to_thread(meeting_requests.get, item_id)

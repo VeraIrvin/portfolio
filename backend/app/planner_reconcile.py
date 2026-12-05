@@ -154,6 +154,25 @@ def _owner_override(connection, target):
     )).first() is not None
 
 
+def reviewed_occurrence(connection, proposal, original_start):
+    start = datetime.fromisoformat(proposal["start"])
+    if original_start is None or start != original_start:
+        return None
+    window = Span(start, start + timedelta(days=1))
+    matches = [
+        entry for entry in private_events(read_calendar(connection, window), window, load_work_calendar())
+        if entry.ref.startswith("r:") and entry.category_key == proposal["category_key"]
+        and entry.timing.event.start == start
+    ]
+    if len(matches) > 1:
+        raise OwnerError("В это время есть несколько вхождений серии; расписание не изменено.")
+    if matches:
+        entry = matches[0]
+        _, rule, day = entry.ref.split(":")
+        return dict(kind="occurrence", rule=rule, day=day), entry.timing.event
+    return None
+
+
 _REVIEW_PROVENANCE = frozenset({"time_source", "duration_source"})
 
 
@@ -574,10 +593,10 @@ def list_pending(database, page: int = 0) -> str:
                           "ocr_add": "проверить распознанное событие и подтвердить",
                           "import_add": "проверить импортированное событие и подтвердить"}
                 reasons = {
-                    "ocr_complete": "проверьте распознанную категорию и время; требуется approve",
+                    "ocr_complete": "проверьте распознанное время; требуется approve",
                     "native_review_complete": "проверьте время и метку в Goodnotes; для добавления требуется approve",
                     "regular_requires_edit": "изменение регулярного события уточните вручную",
-                    "manual_import": "проверьте категорию и время; требуется approve; Drive не изменён",
+                    "manual_import": "проверьте время; требуется approve; Drive не изменён",
                     "ocr_partial": "распознана только часть события; уточните время в планере",
                     "ocr_uncertain": "изображение требует проверки; расписание сохранено",
                     "ocr_unavailable": "локальное распознавание недоступно; расписание сохранено",
@@ -587,11 +606,11 @@ def list_pending(database, page: int = 0) -> str:
                     "duplicate_month": "две страницы на месяц; выберите правильную в планере и повторите импорт",
                     "manual_vacation": "сохранено ручное изменение отпуска",
                     "vacation_removed": "отметка отпуска исчезла; подтвердите восстановление работы",
-                    "missing_travel_buffer": "проверьте категорию и время события",
-                    "missing_duration": "задайте длительность категории и повторите импорт",
+                    "missing_travel_buffer": "проверьте время события",
+                    "missing_duration": "укажите время окончания",
                     "missing_time": "для дополнительного события укажите фактическое время",
                     "missing_or_ambiguous_time": "укажите точное время события в планере или через /add",
-                    "unknown_or_ambiguous_category": "уточните категорию или псевдоним и повторите импорт",
+                    "unknown_or_ambiguous_category": "проверьте время события",
                     "unsupported_instruction": "перенос/отмену/повторение задайте вручную",
                 }
                 label = reasons.get(proposal.get("reason"), labels[row.kind])
@@ -629,11 +648,23 @@ def resolve_pending(database, id: int, decision: str, *, expected_key: str | Non
                 return "Предложение отклонено."
             if kind in ("add", "ocr_add", "import_add") and decision == "approve":
                 proposal = corrected if corrected is not None else json.loads(row.proposal)
+                if corrected is not None and (target := proposal.pop("occurrence", None)) is not None:
+                    proposal.pop("occurrence_snapshot")
+                    unchanged = proposal.pop("occurrence_unchanged")
+                    if not unchanged:
+                        connection.execute(insert(exceptions).values(
+                            rule_key=target["rule"], original_day=date.fromisoformat(target["day"]),
+                            manual=True, **_values(proposal),
+                        ))
+                    connection.execute(update(pending).where(pending.c.id == id).values(state="approved"))
+                    connection.commit()
+                    return ("Событие уже в календаре." if unchanged else
+                            "Время этого вхождения обновлено. Серия не изменена.")
                 neutral = corrected is not None and proposal["category_key"] is None
                 if neutral:
                     category = ensure_default_category(connection)
                     if not category.blocking:
-                        raise OwnerError("Выберите категорию, которая блокирует время.")
+                        raise OwnerError("Не удалось сохранить событие как занятое время.")
                     proposal.update(category_id=category.id, category_key=category.slug)
                 else:
                     categories, catalog = _catalog(connection)

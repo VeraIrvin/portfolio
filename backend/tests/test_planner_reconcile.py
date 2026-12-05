@@ -415,7 +415,7 @@ def test_incomplete_native_review_is_replaced_when_owner_supplies_duration(plann
         assert first.kind == "review"
         assert json.loads(first.proposal)["start"].startswith("2026-02-02T12:00")
         connection.execute(update(Category).where(Category.slug == "sample").values(duration=45))
-    assert "длительность" in list_pending(database)
+    assert "время окончания" in list_pending(database)
     with pytest.raises(OwnerError):
         resolve_pending(database, first.id, "approve")
     result = run(engine, value, version="v2")

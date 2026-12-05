@@ -7,7 +7,7 @@ from sqlalchemy import insert, select, update
 
 from app.calendar_admin import InitialCalendar, initialize
 from app.calendar_domain import MOSCOW
-from app.calendar_store import events, routines
+from app.calendar_store import events, exceptions, routines
 from app.db import Category, create_db_engine
 from app.migration import upgrade_database
 from app.owner_service import aliases
@@ -163,7 +163,7 @@ def test_correction_preview_never_publishes_and_confirmation_is_standalone(revie
 
 
 @pytest.mark.parametrize('text', [
-    'arbitrary | 09:00 | 10:00', 'sample | 9:00 | 10:00',
+    'sample | 9:00 | 10:00',
     'sample | 09:60 | 10:00', 'sample | 23:00 | 01:00',
     'sample | 09:00 | 09:00', 'sample | 2098-06-12 09:00 | 10:00',
     'sample | 09:00 | 10:00 | 1',
@@ -214,7 +214,7 @@ def test_stale_row_category_and_changed_proposal_rejected(review):
     resolve_pending(service.database, row.id, 'dismiss')
 
 
-def test_missing_buffers_and_exact_unambiguous_aliases(review):
+def test_unknown_or_ambiguous_name_does_not_require_a_category(review):
     service, engine = review
     row = queue(engine)
     with engine.begin() as connection:
@@ -225,19 +225,20 @@ def test_missing_buffers_and_exact_unambiguous_aliases(review):
     preview = service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00')
     assert (preview.before, preview.after) == (0, 0)
     assert service.prepare_correction(row.id, row.key, 'Synthetic Alias | 09:00 | 10:00 | 0 | 0').title == 'Synthetic'
-    with pytest.raises(OwnerError):
-        service.prepare_correction(row.id, row.key, 'synthetic alias extra | 09:00 | 10:00 | 0 | 0')
+    assert service.prepare_correction(row.id, row.key, 'synthetic alias extra | 09:00 | 10:00').title == 'synthetic alias extra'
     # A name/key collision between two categories is ambiguous even if one is an exact key.
     with engine.begin() as connection:
         connection.execute(update(Category).where(Category.id == other.id).values(name='sample'))
-    with pytest.raises(OwnerError):
-        service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00 | 0 | 0')
+    service.apply_correction(row.id, row.key, 'sample | 09:00 | 10:00')
+    with engine.connect() as connection:
+        assert connection.scalar(select(Category.slug).join(events, events.c.category_id == Category.id)) == 'owner-event'
 
 
 @pytest.mark.parametrize('text', [
     'категория - Synthetic\nвремя начала 17:30, окончание 21:30',
     'категория: Synthetic; начало: 17:30; конец: 21:30.',
     'начало 17:30\nокончание 21:30',
+    '17:30–21:30',
 ])
 def test_labeled_correction_applies_once_with_card_date(review, text):
     service, engine = review
@@ -247,6 +248,16 @@ def test_labeled_correction_applies_once_with_card_date(review, text):
         event = connection.execute(select(events)).one()
         assert event.event_start == event.busy_start == datetime(2098, 6, 11, 14, 30)
         assert event.event_end == event.busy_end == datetime(2098, 6, 11, 18, 30)
+
+
+def test_time_only_applies_even_without_a_known_title(review):
+    service, engine = review
+    row = queue(engine)
+    service.apply_correction(row.id, row.key, '17:30–21:30')
+    with engine.connect() as connection:
+        item = connection.execute(select(events.c.title, Category.slug)
+                                  .join(Category, events.c.category_id == Category.id)).one()
+        assert item == ('Событие', 'owner-event')
 
 
 def test_multiple_correction_dates_ask_only_for_one_date(review):
@@ -339,6 +350,29 @@ def test_regular_guard_and_safe_display(review):
     assert service.card(known.id).action is None
     with pytest.raises(OwnerError):
         service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00')
+
+
+@pytest.mark.parametrize(('ends', 'changed'), [(time(16), False), (time(17), True)])
+def test_end_only_whole_hour_matches_only_the_shown_occurrence(review, ends, changed):
+    service, engine = review
+    with engine.begin() as connection:
+        category = connection.scalar(select(Category.id).where(Category.slug == 'sample'))
+        connection.execute(insert(routines).values(
+            key='synthetic-weekly', category_id=category, mode='regular',
+            weekday_mask=1 << datetime(2098, 6, 11).weekday(), start=time(15), end=ends,
+            skip_vacation=False, trip_policy='keep'))
+    row = queue(engine, start='2098-06-11T15:00:00+03:00')
+    service.apply_correction(row.id, row.key, 'закончится в 16\nкатегория - Synthetic')
+    with engine.connect() as connection:
+        assert connection.scalar(select(pending.c.state)) == 'approved'
+        assert connection.scalar(select(routines.c.end)) == ends
+        assert connection.execute(select(events.c.id)).first() is None
+        override = connection.execute(select(exceptions)).one_or_none()
+        if changed:
+            assert override.manual and override.original_day.isoformat() == '2098-06-11'
+            assert override.event_end == datetime(2098, 6, 11, 13)
+        else:
+            assert override is None
 
 
 def test_changed_row_evidence_without_key_change_invalidates_preview(review):

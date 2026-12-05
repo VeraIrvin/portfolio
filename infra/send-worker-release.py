@@ -173,7 +173,7 @@ def app_path(path):
     return (allowed_path(path) or path.startswith(('backend/app/', 'backend/tests/', 'frontend/',
                                                  'worker/', 'infra/'))
             or path in {'Dockerfile', '.dockerignore', 'Makefile', 'backend/pyproject.toml',
-                        'backend/uv.lock'})
+                        'backend/uv.lock', 'ROADMAP.md', 'SPEC.md'})
 
 
 def app_payload_path(path):

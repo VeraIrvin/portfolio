@@ -179,7 +179,7 @@ def format_summary(
             line += " (не блокирует)"
         used += len(line.encode("utf-16-le")) // 2 + 1
         if used > 3_900:
-            command = "/today" if offset == 0 else "/week"
+            command = "/today" if offset == 0 else "/month"
             lines.append(f"Ещё событий: {len(events) - i}. Полный список: {command}.")
             break
         lines.append(line)

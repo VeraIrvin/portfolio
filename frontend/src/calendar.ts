@@ -32,9 +32,6 @@ export function monthDays(date: string): string[] {
   const count = (midnight(addMonths(first, 1)) - midnight(start)) / DAY;
   return Array.from({ length: Math.ceil(count / 7) * 7 }, (_, index) => addDays(start, index));
 }
-export function visualDate(date: string, now: number): string {
-  return date === dateKey(now) && now < midnight(date) + 3_600_000 ? addDays(date, -1) : date;
-}
 export function segments(data: CalendarData, start: number, end: number, now: number): Segment[] {
   const lower = Math.max(start, now, Date.parse(data.range_start));
   const upper = Math.min(end, Date.parse(data.range_end));
@@ -43,23 +40,6 @@ export function segments(data: CalendarData, start: number, end: number, now: nu
 }
 export function timeRange(segment: Segment, endOfDay = false): string {
   return `${timeFormatter.format(segment.start)}–${endOfDay && dateKey(segment.start) !== dateKey(segment.end) ? '24:00' : timeFormatter.format(segment.end)}`;
-}
-export function layoutOverlaps(items: Segment[]): (Segment & { column: number; columns: number })[] {
-  const result: (Segment & { column: number; columns: number })[] = [];
-  let group: typeof result = [];
-  let ends: number[] = [];
-  let groupEnd = -Infinity;
-  const flush = () => { for (const item of group) item.columns = ends.length; group = []; ends = []; };
-  for (const item of items) {
-    if (item.start >= groupEnd) { flush(); groupEnd = -Infinity; }
-    let column = ends.findIndex(end => end <= item.start);
-    if (column < 0) column = ends.length;
-    ends[column] = item.end;
-    const placed = { ...item, column, columns: 1 };
-    group.push(placed); result.push(placed); groupEnd = Math.max(groupEnd, item.end);
-  }
-  flush();
-  return result;
 }
 export function publicColor(value: string): string {
   return /^#[0-9a-f]{6}$/i.test(value) ? value : '#dce3e8';
