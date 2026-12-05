@@ -213,6 +213,17 @@ def test_ocr_can_complete_known_native_text_without_a_clock():
     assert result.start == datetime(2027, 1, 1, 9)
 
 
+@pytest.mark.parametrize("clock", ["13:00 Synthetic appointment", "13:00 Class"])
+def test_native_untimed_note_does_not_hide_separate_timed_ocr_candidate(clock):
+    value = cell("Synthetic note")
+    value["graphics"] = [{"kind": "fill-image", "fingerprint": "synthetic-appointment"}]
+    value["ocr"] = sanitize_ocr([clock, "Synthetic note"])
+    note, appointment = recognize(value, CATALOG)
+    assert note.reason == "unresolved_native_note" and note.start is None
+    assert appointment.status == "pending" and appointment.origin == "ocr"
+    assert appointment.start == datetime(2027, 1, 1, 13)
+
+
 def test_local_sticker_approval_needs_explicit_time_and_exact_evidence():
     catalog = [dict(CATALOG[0], evidence={"sticker_fingerprints": ["approved"]})]
     value = cell("09:00")

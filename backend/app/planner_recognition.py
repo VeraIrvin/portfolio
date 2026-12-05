@@ -220,7 +220,7 @@ def recognize(cell: dict, categories: Iterable) -> list[Candidate]:
     appointments = [item for item in native if item.status != "vacation"]
     if any(item.status in ("recognized", "marker")
            or item.start is not None or item.reason in (
-               "unsafe_text", "unsupported_instruction", "travel_or_vacation", "unresolved_native_note")
+               "unsafe_text", "unsupported_instruction", "travel_or_vacation")
            for item in appointments):
         return native
     if cell.get("ocr") is not None:
@@ -229,6 +229,12 @@ def recognize(cell: dict, categories: Iterable) -> list[Candidate]:
                if _normal(text) not in _VACATION_MARKERS):
             return native
         ocr = _recognize_ocr(cell, catalog)
+        if any(item.reason == "unresolved_native_note" for item in appointments):
+            # OCR can read a flattened appointment alongside an unrelated native note.
+            # Keep the native note; use OCR only as additional timed review evidence.
+            timed = [item for item in ocr if item.start is not None]
+            completed = {item.category_key for item in timed if item.category_key is not None}
+            return [item for item in native if item.category_key not in completed] + timed
         if (any(item.reason == "ocr_complete" or item.start for item in ocr)
                 or not any(item.category_key for item in appointments)):
             return [item for item in native if item.status == "vacation"] + ocr

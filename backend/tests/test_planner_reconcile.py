@@ -549,6 +549,22 @@ def ocr_cell(lines=None, status="read"):
     return value
 
 
+def test_timed_ocr_and_untimed_native_note_both_reach_owner_queue(planner):
+    from app.planner_review import PlannerReviews
+
+    database, engine = planner
+    value = ocr_cell(["Synthetic 13:00"])
+    value["spans"] = cell(text="Separate synthetic note")["spans"]
+    report = run(engine, value)
+    assert (report["added"], report["pending"], report["new_pending"]) == (0, 2, 2)
+    now = datetime(2026, 2, 1, tzinfo=UTC)
+    reviews = PlannerReviews(database)
+    timed = reviews.browse("ready", now=now)
+    note = reviews.browse("clarify", now=now)
+    assert timed.action == "approve" and timed.start.hour == 13
+    assert note.has_visible_note and note.start is None
+
+
 def test_ocr_approval_creates_standalone_once_and_failure_never_deletes(planner):
     database, engine = planner
     value = ocr_cell()
