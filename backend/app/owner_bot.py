@@ -27,6 +27,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.calendar_domain import MOSCOW, Span, local_at
 from app.meeting_requests import MeetingError
+from app.owner_service import TELEGRAM_EVENT_CATEGORIES
 from app.owner_text import HELP, TIME_INTERVAL_PATTERN, Parsed, event_text, pages, parse
 from app.owner_types import AddEvent, AddEvents, OwnerError
 from app.planner_review import (
@@ -162,7 +163,7 @@ def build_dispatcher(
         return InlineKeyboardButton(text=label, callback_data="owner:" + token)
 
     async def send(message: Message, text: str, buttons: list[InlineKeyboardButton] | None = None,
-                   *, protect: bool = False):
+                   *, protect: bool = False, columns: int = 1):
         if buttons:
             group = secrets.token_urlsafe(16)
             for item in buttons:
@@ -171,7 +172,9 @@ def build_dispatcher(
                     pending[token] = replace(pending[token], group=group)
         chunks = pages(text)
         for index, chunk in enumerate(chunks):
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[[b] for b in buttons]) if buttons and index == len(chunks) - 1 else None
+            keyboard = (InlineKeyboardMarkup(inline_keyboard=[buttons[i:i + columns]
+                                                               for i in range(0, len(buttons), columns)])
+                        if buttons and index == len(chunks) - 1 else None)
             await message.answer(chunk, parse_mode=None, reply_markup=keyboard,
                                  protect_content=protect,
                                  link_preview_options=LinkPreviewOptions(is_disabled=True))
@@ -229,8 +232,12 @@ def build_dispatcher(
                 # The original card may have been deleted. Its decision is still final.
                 pass
 
-    async def receipt(message: Message, value):
-        controls = [button("Отменить изменение", "undo", value.change_id)] if value.change_id else None
+    async def receipt(message: Message, value, *, choose_category: bool = False):
+        controls = []
+        if value.change_id:
+            if choose_category:
+                controls.append(button("Выбрать категорию", "category-menu", value.change_id))
+            controls.append(button("Отменить изменение", "undo", value.change_id))
         await send(message, value.text, controls, protect=True)
 
     def mini_buttons() -> list[InlineKeyboardButton] | None:
@@ -419,7 +426,7 @@ def build_dispatcher(
                        protect=True)
         else:
             result = await asyncio.to_thread(service.apply, value, expected=preview.revision, confirmed=addition)
-            await receipt(message, result)
+            await receipt(message, result, choose_category=addition)
 
     async def parsed(message: Message, value: Parsed):
         if value.query is not None:
@@ -636,6 +643,17 @@ def build_dispatcher(
             elif value.kind == "apply":
                 mutation, revision = value.value
                 await receipt(message, await asyncio.to_thread(service.apply, mutation, expected=revision, confirmed=True))
+            elif value.kind == "category-menu":
+                await close_buttons(message)
+                await send(message, "Категория события. Можно оставить как есть.", [
+                    *(button(label, "event-category", (value.value, key))
+                      for key, (label, _) in TELEGRAM_EVENT_CATEGORIES.items()),
+                    button("Отменить изменение", "undo", value.value),
+                ], protect=True, columns=2)
+            elif value.kind == "event-category":
+                result = await asyncio.to_thread(service.categorize_created_events, *value.value)
+                await close_buttons(message)
+                await receipt(message, result)
             elif value.kind == "undo":
                 await receipt(message, await asyncio.to_thread(service.undo, value.value))
             elif value.kind == "text":

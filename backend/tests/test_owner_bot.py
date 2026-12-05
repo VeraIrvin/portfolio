@@ -73,6 +73,10 @@ class Service:
         self.applied.append(action)
         return Receipt(12, "Синтетическое изменение применено")
 
+    def categorize_created_events(self, change_id, choice):
+        self.calls.append(("category", change_id, choice))
+        return Receipt(change_id, "Категория выбрана")
+
     def undo(self, change_id=None):
         self.calls.append(("undo", change_id))
         return Receipt(13, "Изменение отменено")
@@ -264,6 +268,28 @@ def test_add_saves_spoken_hours_without_asking_again():
         assert event.times.start.isoformat() == "2026-12-14T10:00:00+03:00"
         assert event.times.end.isoformat() == "2026-12-14T19:00:00+03:00"
         assert len(sent(session)) == 2 and labeled(session, "Отменить изменение")
+    asyncio.run(scenario())
+
+
+def test_add_offers_optional_category_menu_in_requested_order_and_keeps_undo():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("Синтетический семинар завтра 10:00–11:00"))
+        assert len(service.applied) == 1
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Выбрать категорию")))
+        markup = sent(session)[-1].reply_markup.inline_keyboard
+        assert [item.text for row in markup for item in row] == [
+            "Встреча", "Другое", "Зал", "Массаж", "Французский", "Психотерапия",
+            "Работа на удалёнке", "Работа в офисе", "Косметолог", "Зубной", "Врач", "Путешествие",
+            "Отменить изменение",
+        ]
+        select = labeled(session, "Встреча")
+        await feed(bot, dispatcher, callback_query=callback(select))
+        undo = labeled(session, "Отменить изменение")
+        await feed(bot, dispatcher, callback_query=callback(select))
+        assert service.calls.count(("category", 12, "meeting")) == 1 and len(service.applied) == 1
+        await feed(bot, dispatcher, callback_query=callback(undo))
+        assert ("undo", 12) in service.calls
     asyncio.run(scenario())
 
 

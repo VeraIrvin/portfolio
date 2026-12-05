@@ -325,6 +325,37 @@ def test_multiple_dates_are_atomic_idempotent_and_undo_together(owner):
     assert owner.snapshot(window()) == baseline
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_choosing_category_preserves_intervals_and_single_batch_undo(owner, existing):
+    if existing:
+        apply(owner, SetCategory(CategoryDraft("synthetic-gym", "Тренировка", "#112233")))
+    baseline = owner.snapshot(window())
+    catalog = owner.catalog()
+    action = AddEvents((
+        AddEvent("Synthetic first", times()),
+        AddEvent("Synthetic second", times("2026-02-03T12:00", "2026-02-03T13:00")),
+    ))
+    receipt = apply(owner, action)
+    chosen = owner.categorize_created_events(receipt.change_id, "gym")
+    assert chosen.change_id == receipt.change_id
+    entries = [item for item in owner.snapshot(window()) if item.ref.startswith("e")]
+    assert {item.category for item in entries} == {"synthetic-gym" if existing else "owner-choice-gym"}
+    assert [item.timing.event.start for item in entries] == [event.times.start for event in action.events]
+    assert [item.timing.event.end for item in entries] == [event.times.end for event in action.events]
+    owner.undo(chosen.change_id)
+    assert owner.snapshot(window()) == baseline
+    assert owner.catalog() == catalog
+
+
+def test_stale_category_button_does_not_change_other_events(owner):
+    created = apply(owner, AddEvent("Synthetic first", times()))
+    apply(owner, AddEvent("Synthetic second", times("2026-02-03T12:00", "2026-02-03T13:00")))
+    baseline = owner.snapshot(window())
+    with pytest.raises(OwnerError, match="Расписание изменилось"):
+        owner.categorize_created_events(created.change_id, "meeting")
+    assert owner.snapshot(window()) == baseline
+
+
 def test_invalid_later_date_rolls_back_whole_batch(owner):
     action = AddEvents((
         AddEvent("Synthetic valid", times(), "sample"),

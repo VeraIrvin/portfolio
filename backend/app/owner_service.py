@@ -104,6 +104,21 @@ TABLES = (
 )
 TABLE_BY_NAME = {table.name: table for table in TABLES}
 
+TELEGRAM_EVENT_CATEGORIES = {
+    "meeting": ("Встреча", ("встречи",)),
+    "other": ("Другое", ("owner-event", "событие")),
+    "gym": ("Зал", ("тренировка", "тренировки", "спортзал")),
+    "massage": ("Массаж", ()),
+    "french": ("Французский", ("французский язык", "français")),
+    "psychotherapy": ("Психотерапия", ("терапия",)),
+    "remote-work": ("Работа на удалёнке", ("работа на удаленке", "удалённая работа", "удаленная работа", "remote")),
+    "office-work": ("Работа в офисе", ("офис", "офисная работа", "office")),
+    "cosmetologist": ("Косметолог", ("косметология",)),
+    "dentist": ("Зубной", ("стоматолог", "стоматология", "зубы")),
+    "doctor": ("Врач", ("приём врача", "прием врача")),
+    "travel": ("Путешествие", ("поездка", "owner-trip")),
+}
+
 
 def _normalize(value: str) -> str:
     return " ".join(value.casefold().split())
@@ -620,6 +635,40 @@ class OwnerService:
                 return Receipt(change_id, text)
         except IntegrityError as error:
             raise OwnerError("Изменение нарушает целостность календаря; проверьте параметры.") from error
+
+    def categorize_created_events(self, change_id: int, choice: str) -> Receipt:
+        """Categorize the just-created batch without introducing a second undo step."""
+        label, synonyms = TELEGRAM_EVENT_CATEGORIES[choice]
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            latest = connection.execute(select(changes).order_by(changes.c.id.desc()).limit(1)).first()
+            if (latest is None or latest.id != change_id or latest.undone
+                    or latest.after_revision != self._revision(connection)):
+                raise OwnerError("Расписание изменилось. Категорию можно изменить в личном календаре.")
+            before, after = _decode(latest.before_rows), _decode(latest.after_rows)
+            created = after.get(events.name, [])
+            if not created or before.get(events.name):
+                raise OwnerError("Выбор категории для этой записи недоступен.")
+            names = (f"owner-choice-{choice}", choice, label, *synonyms)
+            known = self._catalog(connection)
+            category = next((item for name in names for item in known
+                             if _normalize(name) in (_normalize(item.key), _normalize(item.name), *item.aliases)), None)
+            if category is None:
+                # Create missing choices only on explicit selection; never rewrite existing settings.
+                target = self._save_category(connection, CategoryDraft(f"owner-choice-{choice}", label))
+                after.setdefault(Category.__tablename__, []).append(dict(target._mapping))
+                after.setdefault(aliases.name, []).extend(dict(row) for row in connection.execute(
+                    select(aliases).where(aliases.c.category_id == target.id)).mappings())
+            else:
+                target = self._category(connection, category.key)
+            if any(row["category_id"] != target.id for row in created):
+                connection.execute(update(events).where(events.c.id.in_([row["id"] for row in created]))
+                                   .values(category_id=target.id))
+                for row in created:
+                    row["category_id"] = target.id
+                connection.execute(update(changes).where(changes.c.id == change_id).values(
+                    after_rows=_encode(after), after_revision=self._revision(connection)))
+            return Receipt(change_id, f"Категория: {label}.")
 
     @staticmethod
     def _diff(before, after):
