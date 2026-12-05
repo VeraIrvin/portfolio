@@ -254,6 +254,19 @@ def test_complete_message_with_two_dates_applies_one_batch_and_offers_one_undo()
     asyncio.run(scenario())
 
 
+def test_add_saves_spoken_hours_without_asking_again():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/add"))
+        await feed(bot, dispatcher, message=message("14 декабря Синтетический семинар\nс 10 утра до 19 часов"))
+        event, = service.applied
+        assert event.title == "Синтетический семинар"
+        assert event.times.start.isoformat() == "2026-12-14T10:00:00+03:00"
+        assert event.times.end.isoformat() == "2026-12-14T19:00:00+03:00"
+        assert len(sent(session)) == 2 and labeled(session, "Отменить изменение")
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("command", ["/pending", "/sync"])
 def test_future_stage_commands_do_not_claim_success(command):
     async def scenario():

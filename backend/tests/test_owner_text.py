@@ -65,6 +65,16 @@ def test_full_natural_date_needs_no_weekday_guess():
     assert action.times.end == local_at(date(2026, 12, 9), time(15, 45))
 
 
+@pytest.mark.parametrize("interval", ["с 10 утра до 19 часов", "с 10 часов утра до 7 вечера",
+                                      "с 10:00 утра по 19:00", "10 утра–7 часов вечера"])
+def test_spoken_hours_preserve_date_and_title(interval):
+    value = parsed(f"14 декабря Синтетический семинар\n{interval}")
+    assert value.question is None
+    assert value.action.title == "Синтетический семинар"
+    assert value.action.times.start == local_at(date(2026, 12, 14), time(10))
+    assert value.action.times.end == local_at(date(2026, 12, 14), time(19))
+
+
 @pytest.mark.parametrize("text", [
     'В субботу синтетическая встреча',
     'Добавь лабораторию завтра',

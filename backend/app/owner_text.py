@@ -49,7 +49,8 @@ new — только новые события; future — также сущес
 
 MONTHS = {name: n for n, name in enumerate(("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"), 1)}
 WEEKDAYS = {"понедельник": 0, "вторник": 1, "среду": 2, "четверг": 3, "пятницу": 4, "субботу": 5, "воскресенье": 6}
-TIME_INTERVAL_PATTERN = r"(?<![\d:])(?:с\s*)?(\d{1,2}(?::\d{2})?)\s*(?:[-–—]|до|по)\s*(\d{1,2}(?::\d{2})?)(?![\d:])"
+_INTERVAL_CLOCK = r"\d{1,2}(?::\d{2})?(?:\s+(?:утра|дня|вечера|ночи|час(?:а|ов)?)(?!\w))*"
+TIME_INTERVAL_PATTERN = rf"(?<![\d:])(?:с\s*)?({_INTERVAL_CLOCK})\s*(?:[-–—]|до|по)\s*({_INTERVAL_CLOCK})(?![\d:])"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +84,27 @@ def _clock(value: str) -> time:
     if clock.tzinfo is not None:
         raise ValueError("ожидается московское время без смещения")
     return clock
+
+
+def _spoken_clock(value: str) -> time:
+    number, *words = value.casefold().split()
+    clock = _clock(number)
+    periods = [word for word in words if word in ("утра", "дня", "вечера", "ночи")]
+    if len(periods) > 1:
+        raise OwnerError("У времени указано несколько частей суток.")
+    if not periods:
+        return clock
+    hour = clock.hour
+    period = periods[0]
+    if period == "дня" and 1 <= hour <= 6 or period == "вечера" and 5 <= hour < 12:
+        hour += 12
+    elif period == "ночи" and (hour == 12 or 10 <= hour < 12):
+        hour = hour % 12 if hour == 12 else hour + 12
+    limits = {"утра": range(1, 13), "дня": range(12, 19), "вечера": range(17, 24),
+              "ночи": (*range(6), 22, 23)}
+    if hour not in limits[period]:
+        raise OwnerError("Указанный час не совпадает с частью суток.")
+    return clock.replace(hour=hour)
 
 
 def _category(name: str, categories: tuple[OwnerCategory, ...]) -> OwnerCategory | None:
@@ -181,7 +203,7 @@ def event_text(text: str, *, reference: date) -> EventText:
     interval = re.search(TIME_INTERVAL_PATTERN, remaining, re.I)
     start = end = None
     if interval:
-        start, end = _clock(interval[1]), _clock(interval[2])
+        start, end = _spoken_clock(interval[1]), _spoken_clock(interval[2])
         remaining = remaining[:interval.start()] + " " + remaining[interval.end():]
     if interval and re.search(TIME_INTERVAL_PATTERN, remaining, re.I):
         raise OwnerError("Укажите один общий интервал времени для перечисленных дат.")
