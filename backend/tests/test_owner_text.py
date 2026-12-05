@@ -75,6 +75,30 @@ def test_spoken_hours_preserve_date_and_title(interval):
     assert value.action.times.end == local_at(date(2026, 12, 14), time(19))
 
 
+@pytest.mark.parametrize(("expression", "hour", "minute"), [
+    ("6 дек в 15:00 на один час", 16, 0),
+    ("6 дек. 2026 в 15:00 на 1 час 30 минут", 16, 30),
+    ("6 ДЕК в 15 на полчаса", 15, 30),
+    ("6 декабря в 15:00 на 45 минут", 15, 45),
+    ("6 дек в 15:00 на полтора часа", 16, 30),
+])
+def test_short_month_and_explicit_duration_save_complete_interval(expression, hour, minute):
+    value = parsed(f"Синтетический семинар {expression}")
+    assert value.question is None
+    assert value.action.title == "Синтетический семинар"
+    assert value.action.times.start == local_at(date(2026, 12, 6), time(15))
+    assert value.action.times.end == local_at(date(2026, 12, 6), time(hour, minute))
+
+
+@pytest.mark.parametrize(("expression", "reason"), [
+    ("6 дек в 15:00 на 0 минут", "больше нуля"),
+    ("6 дек в 23:30 на один час", "после полуночи"),
+])
+def test_invalid_duration_does_not_save(expression, reason):
+    with pytest.raises(OwnerError, match=reason):
+        parsed(f"Синтетический семинар {expression}")
+
+
 @pytest.mark.parametrize("text", [
     'В субботу синтетическая встреча',
     'Добавь лабораторию завтра',

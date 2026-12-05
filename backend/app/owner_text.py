@@ -48,9 +48,22 @@ new — только новые события; future — также сущес
 Можно написать: «сегодня не иду в …», «в эту субботу с 14 до 17 …», «Семинар с 10:00 по 19:00 14 и 15 декабря», «перенеси … на 14 декабря в 12», «с 21 по 24 декабря отпуск», «когда я свободна на этой неделе вечером?». Для неоднозначных дат и событий предложим выбор; для нового события нужны название, дата и время начала и окончания. Голосовые не скачиваются."""
 
 MONTHS = {name: n for n, name in enumerate(("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"), 1)}
+MONTHS.update({name: n for n, name in enumerate(
+    ("янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"), 1)})
+MONTHS["сент"] = 9
 WEEKDAYS = {"понедельник": 0, "вторник": 1, "среду": 2, "четверг": 3, "пятницу": 4, "субботу": 5, "воскресенье": 6}
 _INTERVAL_CLOCK = r"\d{1,2}(?::\d{2})?(?:\s+(?:утра|дня|вечера|ночи|час(?:а|ов)?)(?!\w))*"
 TIME_INTERVAL_PATTERN = rf"(?<![\d:])(?:с\s*|в\s+)?({_INTERVAL_CLOCK})\s*(?:[-–—]|до|по)\s*({_INTERVAL_CLOCK})(?![\d:])"
+_DURATION_WORDS = {"один": 1, "одну": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5}
+_DURATION_AMOUNT = rf"(?:\d{{1,4}}|{'|'.join(_DURATION_WORDS)})"
+_TIMED_DURATION = re.compile(
+    rf"(?<![\w:])(?:в\s+|с\s+)?(?P<start>{_INTERVAL_CLOCK})\s+на\s+"
+    rf"(?:(?P<fixed>полчаса|полтора\s+часа|час)|"
+    rf"(?:(?P<hours>{_DURATION_AMOUNT})\s+час(?:а|ов)?"
+    rf"(?:\s+(?:и\s+)?(?P<extra>{_DURATION_AMOUNT})\s+мин(?:ут(?:а|ы)?)?)?|"
+    rf"(?P<minutes>{_DURATION_AMOUNT})\s+мин(?:ут(?:а|ы)?)?))(?![\w:])",
+    re.I,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +176,7 @@ def _date_fields(text: str, reference: date) -> tuple[str, tuple[date, ...], int
 
     months = "|".join(MONTHS)
     numbers = r"\d{1,2}(?:(?:\s*(?:[-–—]|по)\s*\d{1,2})|(?:\s*(?:,|и)\s*\d{1,2})*)"
-    text = re.sub(rf"(?<![\w:–—-])(?<![-–—]\s)(?:с\s+|на\s+|в\s+)?({numbers})\s+({months})(?:\s+(\d{{4}})(?!\d))?(?!\w)", month_dates, text, flags=re.I)
+    text = re.sub(rf"(?<![\w:–—-])(?<![-–—]\s)(?:с\s+|на\s+|в\s+)?({numbers})\s+({months})(?!\w)\.?(?:\s+(\d{{4}})(?!\d))?", month_dates, text, flags=re.I)
 
     def iso_day(match: re.Match[str]) -> str:
         days.append(date.fromisoformat(match[1]))
@@ -198,6 +211,19 @@ def _date_fields(text: str, reference: date) -> tuple[str, tuple[date, ...], int
     return text, unique, weekday
 
 
+def _duration_minutes(match: re.Match[str]) -> int:
+    def amount(group: str) -> int:
+        word = match[group]
+        if word is None:
+            return 0
+        return int(word) if word.isdecimal() else _DURATION_WORDS[word.casefold()]
+
+    if match["fixed"]:
+        part = match["fixed"].casefold()
+        return 30 if part == "полчаса" else 60 if part == "час" else 90
+    return amount("hours") * 60 + amount("extra") + amount("minutes")
+
+
 def event_text(text: str, *, reference: date) -> EventText:
     """Extract explicit local event fields without inventing category or duration."""
     remaining, days, weekday = _date_fields(text.strip().rstrip(".!?"), reference)
@@ -206,7 +232,17 @@ def event_text(text: str, *, reference: date) -> EventText:
     if interval:
         start, end = _spoken_clock(interval[1]), _spoken_clock(interval[2])
         remaining = remaining[:interval.start()] + " " + remaining[interval.end():]
-    if interval and re.search(TIME_INTERVAL_PATTERN, remaining, re.I):
+    elif timed := _TIMED_DURATION.search(remaining):
+        start = _spoken_clock(timed["start"])
+        minutes = _duration_minutes(timed)
+        if not minutes:
+            raise OwnerError("Длительность должна быть больше нуля.")
+        finish = datetime.combine(reference, start) + timedelta(minutes=minutes)
+        if finish.date() != reference:
+            raise OwnerError("Событие заканчивается после полуночи. Укажите даты и время начала и окончания.")
+        end = finish.time()
+        remaining = remaining[:timed.start()] + " " + remaining[timed.end():]
+    if start is not None and (re.search(TIME_INTERVAL_PATTERN, remaining, re.I) or _TIMED_DURATION.search(remaining)):
         raise OwnerError("Укажите один общий интервал времени для перечисленных дат.")
     if re.search(r"\d{1,2}:\d", remaining):
         raise OwnerError("Укажите один интервал времени, например 09:00–10:00.")

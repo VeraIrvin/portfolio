@@ -271,6 +271,19 @@ def test_add_saves_spoken_hours_without_asking_again():
     asyncio.run(scenario())
 
 
+def test_add_accepts_a_short_month_and_spoken_duration_without_followup():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/add"))
+        await feed(bot, dispatcher, message=message("Синтетический семинар 6 дек в 15:00 на один час"))
+        event, = service.applied
+        assert event.title == "Синтетический семинар"
+        assert event.times.start.isoformat() == "2026-12-06T15:00:00+03:00"
+        assert event.times.end.isoformat() == "2026-12-06T16:00:00+03:00"
+        assert len(sent(session)) == 2 and labeled(session, "Выбрать категорию")
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(("messages", "expected"), [
     (["Синтетическая встреча в 16-19", "12 декабря"], ["Укажите дату или день недели."]),
     (["Синтетическая встреча 12 декабря", "с 16 до 19 часов"], ["Укажите время начала и окончания."]),
