@@ -21,7 +21,7 @@ from app.planner_reconcile import (
     reconcile,
     resolve_pending,
 )
-from app.planner_review import PlannerReviews
+from app.planner_review import MissingReviewTime, PlannerReviews
 
 NOW = datetime(2098, 6, 10, 8, tzinfo=MOSCOW)
 
@@ -294,7 +294,7 @@ def test_owner_tombstone_cannot_be_bypassed_by_correction(review):
         service.prepare_correction(next_row.id, next_row.key, text)
 
 
-def test_natural_unknown_title_nearest_card_weekday_and_confirmation(review):
+def test_natural_unknown_title_applies_directly_with_the_card_weekday(review):
     service, engine = review
     row = queue(engine, day='2098-06-15', reason='unresolved_native_note')
     text = 'встреча в субботу 17:30-21:30'
@@ -306,12 +306,39 @@ def test_natural_unknown_title_nearest_card_weekday_and_confirmation(review):
     with engine.connect() as connection:
         assert connection.execute(select(events)).first() is None
         assert set(connection.scalars(select(Category.name))) == {'Synthetic', 'Other'}
-    service.apply_correction(row.id, row.key, text, preview.token)
+    service.apply_correction(row.id, row.key, text)
     with engine.connect() as connection:
         event = connection.execute(select(events)).one()
         assert event.title == 'встреча'
         assert event.event_start == datetime(2098, 6, 14, 14, 30)
         assert 'встреча' not in set(connection.scalars(select(Category.name)))
+
+
+def test_end_only_preserves_known_start_and_does_not_require_travel(review):
+    service, engine = review
+    with engine.begin() as connection:
+        connection.execute(update(Category).where(Category.slug == 'sample').values(before=None, after=None))
+    row = queue(engine, title='Synthetic', start='2098-06-11T17:30:00+03:00')
+    service.apply_correction(row.id, row.key, 'встреча закончится в 21:30')
+    with engine.connect() as connection:
+        event = connection.execute(select(events)).one()
+        assert event.title == 'Synthetic'
+        assert event.event_start == event.busy_start == datetime(2098, 6, 11, 14, 30)
+        assert event.event_end == event.busy_end == datetime(2098, 6, 11, 18, 30)
+
+
+def test_end_only_without_start_keeps_the_end_for_a_short_answer(review):
+    service, engine = review
+    row = queue(engine)
+    with pytest.raises(MissingReviewTime, match='начинается') as missing:
+        service.apply_correction(row.id, row.key, 'встреча закончится в 21:30')
+    with engine.connect() as connection:
+        assert connection.execute(select(events)).first() is None
+    service.apply_correction(row.id, row.key, missing.value.complete('в 17:30'))
+    with engine.connect() as connection:
+        event = connection.execute(select(events)).one()
+        assert event.event_start == datetime(2098, 6, 11, 14, 30)
+        assert event.event_end == datetime(2098, 6, 11, 18, 30)
 
 
 def test_natural_correction_inherits_only_missing_trusted_card_fields(review):
@@ -366,7 +393,7 @@ def test_natural_invalid_dates_and_partial_clocks_never_publish(review, text):
         assert connection.execute(select(events)).first() is None
 
 
-def test_natural_missing_buffer_reply_preserves_card_category_and_time(review):
+def test_natural_correction_accepts_optional_travel_and_preserves_category_and_time(review):
     service, engine = review
     row = ready(engine)
     with engine.begin() as connection:
@@ -374,8 +401,8 @@ def test_natural_missing_buffer_reply_preserves_card_category_and_time(review):
         proposal = json.loads(row.proposal)
         proposal.update(before=None, after=None)
         connection.execute(update(pending).where(pending.c.id == row.id).values(proposal=json.dumps(proposal)))
-    with pytest.raises(OwnerError, match='дороги'):
-        service.prepare_correction(row.id, row.key, 'sample')
+    no_travel = service.prepare_correction(row.id, row.key, 'sample')
+    assert (no_travel.before, no_travel.after) == (0, 0)
     preview = service.prepare_correction(row.id, row.key, 'дорога 5/7')
     assert preview.title == 'Synthetic'
     assert (preview.before, preview.after) == (5, 7)

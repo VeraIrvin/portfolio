@@ -43,7 +43,7 @@ from app.owner_service import OwnerService
 from app.owner_types import OwnerError
 from app.planner_preview import review_preview
 from app.planner_review import PlannerReviews
-from app.sync_notices import SyncNotices, activate_review, release_review
+from app.sync_notices import SyncNotices, activate_review
 from app.work_calendar import WorkCalendar, load_work_calendar
 
 logger = logging.getLogger(__name__)
@@ -208,7 +208,6 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
             sync_status=lambda: sync_status(settings.database),
             sync_reprocess=lambda: request_reprocess(settings.database),
             planner_reviews=reviews,
-            defer_review=lambda item: release_review(settings.database, item),
             activate_review=lambda item: activate_review(settings.database, item),
             review_preview=lambda item, key: review_preview(settings.database, item, key),
             meeting_requests=MeetingRequests(

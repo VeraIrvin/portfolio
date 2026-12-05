@@ -1,4 +1,4 @@
-"""Owner review cards and two-step corrections of isolated planner candidates."""
+"""Owner review cards and checked corrections of isolated planner candidates."""
 from __future__ import annotations
 
 import hmac
@@ -56,6 +56,31 @@ class ReviewCorrection:
     before: int
     after: int
     token: str
+
+
+class MissingReviewTime(OwnerError):
+    """A retained partial correction that needs exactly one clock value."""
+
+    def __init__(self, title: str, day: date, start: time | None, end: time | None,
+                 before: int | None, after: int | None):
+        super().__init__('Во сколько начинается событие?' if start is None else 'Во сколько заканчивается событие?')
+        self.title, self.day, self.start, self.end = title, day, start, end
+        self.before, self.after = before, after
+
+    def complete(self, reply: str) -> str | None:
+        match = re.fullmatch(r'(?:в\s+)?([01]?[0-9]|2[0-3]):([0-5][0-9])[.!]?', reply.strip(), re.I)
+        if match is None:
+            return None
+        clock = time(int(match[1]), int(match[2]))
+        value = f'{self.title} {self.day} {self.start or clock:%H:%M}–{self.end or clock:%H:%M}'
+        if self.before is not None and self.after is not None:
+            value += f' дорога {self.before}/{self.after}'
+        return value
+
+
+_END_ONLY = re.compile(
+    r'(?:(?P<title>.+?)\s+)?(?:закончится|заканчивается|окончание|конец|до)'
+    r'\s*(?:в\s+|[:–—]\s*)?(?P<hour>[01]?[0-9]|2[0-3]):(?P<minute>[0-5][0-9])[.!]?', re.I)
 
 
 _EDITABLE = frozenset({
@@ -281,15 +306,20 @@ class PlannerReviews:
                 if any(re.fullmatch(r'[0-9]{1,4}', value) is None for value in parts[3:]):
                     raise OwnerError('Буферы задайте неотрицательными минутами.')
                 before, after = map(int, parts[3:])
+        elif ends := _END_ONLY.fullmatch(text.strip()):
+            title = card.title or ends['title'] or 'Событие'
+            start_clock = card.start.timetz().replace(tzinfo=None) if card.start else None
+            end_clock = time(int(ends['hour']), int(ends['minute']))
+            before = after = None
         elif move := re.fullmatch(r'перенеси(?:те)? (?:на|в) ([01]?[0-9]|2[0-3]):([0-5][0-9])', text.strip(), re.I):
             title = card.title or ''
-            if card.start is None or card.end is None:
-                raise OwnerError('Во сколько закончится событие? Напишите время начала и окончания.')
             start_clock = time(int(move[1]), int(move[2]))
-            finish = datetime.combine(day, start_clock) + (card.end - card.start)
-            if finish.date() != day:
-                raise OwnerError('Окончание выходит за пределы дня. Укажите время начала и окончания.')
-            end_clock = finish.time()
+            end_clock = None
+            if card.start is not None and card.end is not None:
+                finish = datetime.combine(day, start_clock) + (card.end - card.start)
+                if finish.date() != day:
+                    raise OwnerError('Окончание выходит за пределы дня. Укажите время начала и окончания.')
+                end_clock = finish.time()
             before = after = None
         else:
             try:
@@ -307,6 +337,10 @@ class PlannerReviews:
             start_clock = fields.start or (card.start.timetz().replace(tzinfo=None) if card.start else None)
             end_clock = fields.end or (card.end.timetz().replace(tzinfo=None) if card.end else None)
             before, after = fields.before, fields.after
+            if (not any((fields.day, fields.weekday is not None, fields.start, fields.before is not None)) and fields.title
+                    and not any(fields.title.casefold() == name.casefold()
+                                for item in catalog for name in (item['key'], item['name'], *item['aliases']))):
+                raise OwnerError('Напишите, что поменять. Например: «закончится в 21:30».')
         label = ' '.join(title.casefold().split())
         matches = [item for item in catalog if label in {
             ' '.join(value.casefold().split()) for value in (item['key'], item['name'], *item['aliases'])}]
@@ -316,8 +350,10 @@ class PlannerReviews:
             raise OwnerError('Сократите название события до 256 символов.')
         if len(matches) > 1 or (legacy and not matches):
             raise OwnerError('Укажите точную категорию или однозначный псевдоним.')
+        if start_clock is None and end_clock is None:
+            raise OwnerError('Укажите время события.')
         if start_clock is None or end_clock is None:
-            raise OwnerError('Укажите время начала и окончания, например 09:00–10:00.')
+            raise MissingReviewTime(title, day, start_clock, end_clock, before, after)
         start, end = [datetime.combine(day, value, MOSCOW) for value in (start_clock, end_clock)]
         if end <= start:
             raise OwnerError('Окончание должно быть позже начала в тот же день.')
@@ -328,6 +364,9 @@ class PlannerReviews:
             before = card.before if same_category and card.before is not None else category.before if category else 0
         if after is None:
             after = card.after if same_category and card.after is not None else category.after if category else 0
+        if not legacy:
+            before = 0 if before is None else before
+            after = 0 if after is None else after
         if not _number(before) or not _number(after):
             raise OwnerError('Сколько минут дороги до и после? Допишите «дорога 5/10».')
         if max(before, after) > 1440:
@@ -368,10 +407,10 @@ class PlannerReviews:
         finally:
             engine.dispose()
 
-    def apply_correction(self, item: int, key: str, text: str, token: str) -> str:
+    def apply_correction(self, item: int, key: str, text: str, token: str | None = None) -> str:
         def validate(connection, row):
             proposal, preview = self._correction(connection, row, text)
-            if not isinstance(token, str) or not hmac.compare_digest(preview.token, token):
+            if token is not None and (not isinstance(token, str) or not hmac.compare_digest(preview.token, token)):
                 raise OwnerError('Исправление устарело; проверьте его заново.')
             return proposal
         return resolve_pending(self.database, item, 'approve', expected_key=key, correction=validate)
