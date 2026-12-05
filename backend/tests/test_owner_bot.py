@@ -14,10 +14,10 @@ from aiogram.methods import (
 )
 from aiogram.types import Update
 
-from app.calendar_domain import free_spans
+from app.calendar_domain import EventTiming, Span, free_spans, local_at
 from app.meeting_requests import MeetingError
 from app.owner_bot import build_dispatcher, review_notification
-from app.owner_types import AddEvents, OwnerError, Preview, Receipt
+from app.owner_types import AddEvents, Cancel, OwnerEntry, OwnerError, Preview, Receipt
 from app.planner_review import MissingReviewTime
 from app.run_owner_bot import sync_notice_loop
 from app.sync_notices import Notice
@@ -341,6 +341,53 @@ def test_add_offers_optional_category_menu_in_requested_order_and_keeps_undo():
         assert service.calls.count(("category", 12, "meeting")) == 1 and len(service.applied) == 1
         await feed(bot, dispatcher, callback_query=callback(undo))
         assert ("undo", 12) in service.calls
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 26])
+def test_delete_lists_each_event_and_only_cancels_the_clicked_one(count):
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        day = date(2026, 12, 12)
+        event = Span(local_at(day, time(16)), local_at(day, time(17)))
+        entries = [OwnerEntry(f"e{i + 1}", f"Synthetic {i + 1}", EventTiming(event, event), "sample")
+                   for i in range(count)]
+        service.deletion_options = lambda chosen: (service.revision, entries if chosen == day else [])
+        if count == 1:
+            await feed(bot, dispatcher, callback_query=callback("menu:delete"))
+        else:
+            await feed(bot, dispatcher, message=message("/delete"))
+        assert "На какую дату" in sent(session)[-1].text
+        await feed(bot, dispatcher, message=message("12 дек."))
+        if not count:
+            assert "событий нет" in sent(session)[-1].text and not service.applied
+            return
+        options = [button for answer in sent(session)[1:] for row in answer.reply_markup.inline_keyboard for button in row]
+        assert [button.text for button in options] == [f"16:00–17:00 · Synthetic {i + 1}" for i in range(count)]
+        assert all(answer.protect_content for answer in sent(session)[1:])
+        chosen = options[-1].callback_data
+        await feed(bot, dispatcher, callback_query=callback(chosen))
+        assert service.applied == [Cancel(entries[-1].ref)]
+        undo = labeled(session, "Отменить изменение")
+        await feed(bot, dispatcher, callback_query=callback(chosen))
+        assert service.applied == [Cancel(entries[-1].ref)]
+        await feed(bot, dispatcher, callback_query=callback(undo))
+        assert ("undo", 12) in service.calls
+    asyncio.run(scenario())
+
+
+def test_delete_buttons_do_not_apply_to_a_changed_calendar():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        span = Span(NOW, NOW + timedelta(hours=1))
+        service.deletion_options = lambda _: (service.revision, [OwnerEntry("e1", "Synthetic", EventTiming(span, span), "sample")])
+        await feed(bot, dispatcher, message=message("/delete"))
+        await feed(bot, dispatcher, message=message("сегодня"))
+        chosen, = buttons(session)
+        service.revision += 1
+        await feed(bot, dispatcher, callback_query=callback(chosen))
+        assert not service.applied
+        assert "Откройте /delete заново" in sent(session)[-1].text
     asyncio.run(scenario())
 
 

@@ -33,6 +33,7 @@ HELP = """Время — московское. Новые события с то
 /edit ID YYYY-MM-DD HH:MM HH:MM [CATEGORY] [title="Новое название"]
 Через полночь: /add "Название" YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM [CATEGORY]. /edit поддерживает те же полные даты.
 /cancel ID — одно событие или вхождение r:ключ:YYYY-MM-DD
+/delete — выбрать дату и удалить событие кнопкой
 /routine — список; /routine set KEY CATEGORY 0,2,4 HH:MM HH:MM regular|work|transfer yes|no keep|overlap|day [YYYY-MM-DD YYYY-MM-DD]
 Дни недели: 0=пн, 6=вс, для transfer укажите «-»; yes = пропускать отпуск.
 /routine cancel KEY YYYY-MM-DD — отменить серию с даты (подтверждение)
@@ -296,7 +297,7 @@ def _parse(text: str, now: datetime, categories: tuple[OwnerCategory, ...], entr
     if command == "/add" and not (len(args) >= 4 and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?", args[2])):
         return _parse(text.partition(" ")[2], now, categories, entries)
     if command.startswith("/"):
-        if command in {"/start", "/help", "/today", "/month", "/link", "/mini"}:
+        if command in {"/start", "/help", "/today", "/month", "/link", "/mini", "/delete"}:
             return Parsed(query=(command[1:],))
         if command in {"/pending", "/sync", "/requests"}:
             return Parsed(query=(command[1:], *args[1:]))

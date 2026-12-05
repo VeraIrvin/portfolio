@@ -37,7 +37,7 @@ from app.owner_text import (
     pages,
     parse,
 )
-from app.owner_types import AddEvent, AddEvents, OwnerError
+from app.owner_types import AddEvent, AddEvents, Cancel, OwnerError
 from app.planner_review import (
     MissingReviewTime,
     labeled_review_text,
@@ -74,6 +74,14 @@ class _CounterDraft:
     item: int
     version: int
     day: date
+
+
+@dataclass(frozen=True, slots=True)
+class _DeleteSelection:
+    expires: float
+    token: str
+    revision: int
+    refs: tuple[str, ...]
 
 
 class _PrivateOwner(BaseMiddleware):
@@ -158,6 +166,8 @@ def build_dispatcher(
     offered: _ReviewEdit | None = None
     counter: _CounterDraft | None = None
     event_draft: tuple[float, EventText] | None = None
+    delete_date_deadline: float | None = None
+    delete_selection: _DeleteSelection | None = None
 
     def button(label: str, kind: str, value: Any) -> InlineKeyboardButton:
         now = monotonic()
@@ -193,7 +203,7 @@ def build_dispatcher(
         controls.extend(
             InlineKeyboardButton(text=label, callback_data="menu:" + command)
             for label, command in (
-                ("Проверить расписание", "pending"), ("Добавить", "add"),
+                ("Проверить расписание", "pending"), ("Добавить", "add"), ("Удалить", "delete"),
                 ("Сегодня", "today"), ("Заявки", "requests"),
                 ("Синхронизация и помощь", "more"),
             )
@@ -324,7 +334,41 @@ def build_dispatcher(
         ] if item.status in {"pending", "counterproposed"} else None
         await send(message, request_details(item), controls)
 
+    async def choose_deletion(message: Message, value: str):
+        nonlocal delete_date_deadline, delete_selection
+        today = clock().astimezone(MOSCOW).date()
+        fields = event_text(value, reference=today)
+        if fields.title or fields.start is not None or len(fields.days) > 1 or (
+                fields.day is None and fields.weekday is None):
+            await send(message, "Укажите один день, например «12 декабря».")
+            return
+        day = fields.day or (today + timedelta(days=(fields.weekday - today.weekday()) % 7))
+        revision, entries = await asyncio.to_thread(service.deletion_options, day)
+        label = f"{_WEEKDAY[day.weekday()].capitalize()}, {day:%d.%m.%Y}"
+        if not entries:
+            await send(message, f"{label}: событий нет. Можно указать другую дату.", protect=True)
+            return
+        delete_date_deadline = None
+        token = secrets.token_urlsafe(12)
+        delete_selection = _DeleteSelection(monotonic() + 300, token, revision, tuple(entry.ref for entry in entries))
+        for offset in range(0, len(entries), 25):
+            buttons = []
+            for index in range(offset, min(offset + 25, len(entries))):
+                entry = entries[index]
+                start = entry.timing.event.start.astimezone(MOSCOW)
+                end = entry.timing.event.end.astimezone(MOSCOW)
+                stamps = (f"{start:%H:%M}–{end:%H:%M}" if start.date() == end.date()
+                          else f"{start:%d.%m %H:%M}–{end:%d.%m %H:%M}")
+                title = " ".join(entry.title.split())
+                if len(title) > 48:
+                    title = title[:47].rstrip() + "…"
+                buttons.append([InlineKeyboardButton(text=f"{stamps} · {title}", callback_data=f"delete:{token}:{index}")])
+            prompt = "Удалить это событие?" if len(entries) == 1 else "Нажмите на событие, которое нужно удалить."
+            await message.answer(f"{label}. {prompt}", parse_mode=None, protect_content=True,
+                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
     async def query(message: Message, values: tuple[str, ...]):
+        nonlocal delete_date_deadline
         kind = values[0]
         if kind == "start":
             await asyncio.to_thread(started)
@@ -333,6 +377,9 @@ def build_dispatcher(
             await send(message, "Меню владельца", menu_buttons())
         elif kind == "help":
             await send(message, HELP)
+        elif kind == "delete":
+            delete_date_deadline = monotonic() + 300
+            await send(message, "На какую дату удалить событие? Например, «12 декабря».")
         elif kind == "link":
             await send(message, "Публичный календарь (без названий):\n" + public_url)
         elif kind == "requests":
@@ -451,7 +498,7 @@ def build_dispatcher(
             await action(message, value.action)
 
     async def text(message: Message, value: str):
-        nonlocal editing, offered, counter, event_draft
+        nonlocal editing, offered, counter, event_draft, delete_date_deadline, delete_selection
         value = value.strip()
         intent = value.casefold().rstrip(".!")
         decision = "approve" if intent in {"подтверждаю", "всё верно", "все верно"} else (
@@ -459,6 +506,14 @@ def build_dispatcher(
         if value.startswith("/"):
             editing = offered = counter = None
             event_draft = None
+            delete_date_deadline = delete_selection = None
+        elif delete_date_deadline is not None:
+            if delete_date_deadline > monotonic():
+                await choose_deletion(message, value)
+            else:
+                delete_date_deadline = None
+                await send(message, "Запрос устарел. Откройте /delete заново.")
+            return
         elif editing is None and offered is not None and offered.expires > monotonic():
             reply = message.reply_to_message
             if (decision is not None or labeled_review_text(value) is not None
@@ -558,7 +613,7 @@ def build_dispatcher(
 
     @dispatcher.callback_query()
     async def handle_callback(callback: CallbackQuery):
-        nonlocal editing, offered, counter, event_draft
+        nonlocal editing, offered, counter, event_draft, delete_date_deadline, delete_selection
         # Authentication is already done at the Update middleware, never by payload.
         await callback.answer()
         message = callback.message
@@ -568,6 +623,7 @@ def build_dispatcher(
         if payload.startswith("menu:"):
             editing = offered = counter = None
             event_draft = None
+            delete_date_deadline = delete_selection = None
             command = payload[5:]
             if command == "add":
                 await send(message, "Напишите событие обычным текстом: например, «встреча в субботу 17:30–21:30».")
@@ -576,8 +632,27 @@ def build_dispatcher(
                     InlineKeyboardButton(text=label, callback_data="menu:" + value)
                     for label, value in (("Состояние синхронизации", "sync"), ("Помощь", "help"), ("Главное меню", "menu"))
                 ])
-            elif command in {"today", "pending", "requests", "mini", "sync", "help", "menu"}:
+            elif command in {"today", "pending", "requests", "mini", "sync", "help", "menu", "delete"}:
                 await handle_message(message.model_copy(update={"text": "/" + command}))
+            return
+        if match := re.fullmatch(r"delete:([A-Za-z0-9_-]{16}):([0-9]{1,9})", payload):
+            draft = delete_selection
+            index = int(match[2])
+            if draft is None or draft.token != match[1] or draft.expires <= monotonic() or index >= len(draft.refs):
+                await close_buttons(message)
+                await send(message, "Кнопка устарела. Откройте /delete заново.")
+                return
+            delete_selection = None
+            await close_buttons(message)
+            try:
+                result = await asyncio.to_thread(service.apply, Cancel(draft.refs[index]),
+                                                 expected=draft.revision, confirmed=True)
+            except OwnerError:
+                await send(message, "Событие больше не совпадает с показанным. Откройте /delete заново.", protect=True)
+            except SQLAlchemyError:
+                await send(message, "Календарь временно недоступен. Повторите /delete позже.", protect=True)
+            else:
+                await receipt(message, result)
             return
         if match := re.fullmatch(r"review:(clarify|dismiss|approve|view|photo|next|defer):([1-9][0-9]{0,18}):([0-9a-f]{16})", payload):
             if planner_reviews is None:

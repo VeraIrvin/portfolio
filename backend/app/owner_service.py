@@ -209,6 +209,12 @@ class OwnerService:
             connection.exec_driver_sql("BEGIN")
             return self._entries(connection, window)
 
+    def deletion_options(self, day: date) -> tuple[int, list[OwnerEntry]]:
+        with self.engine.connect() as connection:
+            connection.exec_driver_sql("BEGIN")
+            return self._revision(connection), self._entries(
+                connection, Span(local_at(day), local_at(day + DAY)))
+
     def free(self, window: Span, minutes: int) -> list[Span]:
         if not isinstance(minutes, int) or isinstance(minutes, bool) or minutes <= 0:
             raise OwnerError("Укажите положительную длительность в минутах.")
