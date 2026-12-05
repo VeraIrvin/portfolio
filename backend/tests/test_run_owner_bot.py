@@ -83,3 +83,36 @@ def test_review_push_only_sends_current_card_not_import_summary(monkeypatch, key
         assert call.kwargs["protect_content"] and call.kwargs["reply_markup"] == keyboard
     else:
         bot.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize(("can_preview", "fragment"), [(True, b"synthetic-image"), (True, None), (False, None)])
+def test_review_push_uses_owner_only_photo_when_verified(monkeypatch, can_preview, fragment):
+    results = []
+    notice = Notice("planner-review:10:10", 42, "not sent", 1, 10)
+    queue = SimpleNamespace(claim=lambda now: notice,
+                            finish=lambda item, now, *, delivered: results.append((item, delivered)))
+    card = SimpleNamespace(id=10, key="synthetic-key", can_preview=can_preview)
+    bot = SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock())
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Уточнить", callback_data="review:10")]])
+    previews = []
+
+    def preview(item, key):
+        previews.append((item, key))
+        return fragment
+
+    monkeypatch.setattr("app.run_owner_bot.review_notification", lambda card: ("Карточка для владельца", keyboard))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(sync_notice_loop(bot, queue, SimpleNamespace(notification=lambda *_, **kw: card), preview=preview))
+    assert previews == ([(card.id, card.key)] if can_preview else [])
+    assert results == [(notice, True)]
+    if fragment is not None:
+        args, kwargs = bot.send_photo.await_args
+        assert args[0] == notice.owner and args[1].data == fragment
+        assert kwargs["caption"] == "Карточка для владельца"
+        bot.send_message.assert_not_called()
+    else:
+        args, kwargs = bot.send_message.await_args
+        assert args == (notice.owner, "Карточка для владельца")
+        bot.send_photo.assert_not_called()
+    assert kwargs["protect_content"] and kwargs["reply_markup"] == keyboard

@@ -6,7 +6,7 @@ import fcntl
 import logging
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +25,7 @@ from aiogram.exceptions import (
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
+    BufferedInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     MenuButtonCommands,
@@ -113,10 +114,14 @@ def single_poller(database: Path) -> Iterator[None]:
 
 async def send_telegram(
     bot: Bot, user: int, text: str, *, reply_markup: InlineKeyboardMarkup | None = None,
-    protect_content: bool = False,
+    protect_content: bool = False, photo: bytes | None = None,
 ) -> None:
     try:
-        await bot.send_message(user, text, parse_mode=None, reply_markup=reply_markup, protect_content=protect_content)
+        if photo is None:
+            await bot.send_message(user, text, parse_mode=None, reply_markup=reply_markup, protect_content=protect_content)
+        else:
+            await bot.send_photo(user, BufferedInputFile(photo, filename="fragment.png"), caption=text,
+                                 parse_mode=None, reply_markup=reply_markup, protect_content=protect_content)
     except TelegramRetryAfter as exc:
         raise DeliveryFailure(retry_after=timedelta(seconds=exc.retry_after)) from None
     except (TelegramBadRequest, TelegramForbiddenError, TelegramUnauthorizedError):
@@ -144,7 +149,8 @@ async def summary_loop(
 
 
 async def sync_notice_loop(bot: Bot, queue: SyncNotices, reviews: PlannerReviews | None = None, *,
-                           review_lock: asyncio.Lock | None = None) -> None:
+                           review_lock: asyncio.Lock | None = None,
+                           preview: Callable[[int, str], bytes | None] | None = None) -> None:
     lock = review_lock if review_lock is not None else asyncio.Lock()
     while True:
         # A manual decision can select and consume the next notification itself.
@@ -162,7 +168,10 @@ async def sync_notice_loop(bot: Bot, queue: SyncNotices, reviews: PlannerReviews
                                                            now=utc_now()) if reviews else None
                             if card is not None:
                                 text, keyboard = review_notification(card)
-                                await send_telegram(bot, notice.owner, text, reply_markup=keyboard, protect_content=True)
+                                photo = (await asyncio.to_thread(preview, card.id, card.key)
+                                         if preview is not None and card.can_preview else None)
+                                await send_telegram(bot, notice.owner, text, reply_markup=keyboard,
+                                                    protect_content=True, photo=photo)
                         elif not summary:
                             match = re.fullmatch(r"meeting-request:([1-9][0-9]*)", notice.key)
                             keyboard = InlineKeyboardMarkup(inline_keyboard=[[
@@ -204,6 +213,9 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
         last = (window.end - window.end.resolution).astimezone(MOSCOW).year
         return tuple(year for year in range(first, last + 1) if year not in work_calendar.years)
 
+    def preview(item: int, key: str) -> bytes | None:
+        return review_preview(settings.database, item, key)
+
     try:
         dispatcher = build_dispatcher(
             owner, owner_id=config.owner, public_url=config.public_url,
@@ -214,7 +226,7 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
             planner_reviews=reviews,
             activate_review=lambda item: activate_review(settings.database, item),
             review_lock=review_lock,
-            review_preview=lambda item, key: review_preview(settings.database, item, key),
+            review_preview=preview,
             meeting_requests=MeetingRequests(
                 owner.engine, owner.work_calendar, min_minutes=settings.meeting_min_minutes,
             ),
@@ -223,7 +235,7 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
         async with Bot(config.token, session=AiohttpSession(timeout=20)) as bot:
             await register_menu(bot, config.owner)
             summaries = asyncio.create_task(summary_loop(bot, queue, owner, work_calendar))
-            notices = asyncio.create_task(sync_notice_loop(bot, sync_queue, reviews, review_lock=review_lock))
+            notices = asyncio.create_task(sync_notice_loop(bot, sync_queue, reviews, review_lock=review_lock, preview=preview))
             try:
                 await dispatcher.start_polling(
                     bot, allowed_updates=["message", "callback_query"],
