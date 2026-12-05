@@ -79,6 +79,16 @@ def test_navigation_sections_and_upcoming_priority(review):
     assert service.notification(diagnostic.id, unclear.id, now=NOW) is None
 
 
+@pytest.mark.parametrize('reason', ['unknown_graphics', 'ocr_unavailable', 'ocr_deferred', 'ocr_uncertain'])
+def test_unreadable_graphic_is_not_an_owner_review_card(review, reason):
+    service, engine = review
+    graphic = queue(engine, reason=reason)
+    item = queue(engine, day='2098-06-12', reason='unresolved_native_note')
+    assert service.browse('clarify', now=NOW).id == item.id
+    assert service.browse('import', now=NOW) is None
+    assert service.notification(graphic.id, graphic.id, now=NOW) is None
+
+
 @pytest.mark.parametrize('facts', [
     {'start': '2098-06-11T16:00:00+03:00'},
     {'title': 'Synthetic'},

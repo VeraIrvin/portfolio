@@ -23,7 +23,7 @@ from sqlalchemy import (
     update,
 )
 
-from app.calendar_domain import MOSCOW, Span, private_events
+from app.calendar_domain import MOSCOW, Span, local_at, private_events
 from app.calendar_store import (
     events,
     exceptions,
@@ -275,13 +275,15 @@ def _transfer(old, new, clear_days, *, occurrence=False, lesson=False):
             datetime.fromisoformat(old["end"]) - before == datetime.fromisoformat(new["end"]) - after)
 
 
-def _regular_day(connection, category_id, day):
-    return connection.scalar(select(routines.c.key).where(
-        routines.c.category_id == category_id, routines.c.mode == "regular",
-        routines.c.weekday_mask.bitwise_and(1 << day.weekday()) != 0,
-        (routines.c.valid_from.is_(None) | (routines.c.valid_from <= day)),
-        (routines.c.valid_through.is_(None) | (routines.c.valid_through >= day)),
-    ).limit(1)) is not None
+def _candidate_is_duplicate(candidate, entries):
+    start = candidate.start.replace(tzinfo=MOSCOW) if candidate.start is not None else None
+    end = candidate.end.replace(tzinfo=MOSCOW) if candidate.end is not None else None
+    matches = (
+        entry for entry in entries if entry.category_key == candidate.category_key
+        and (entry.ref.startswith("r:") if start is None else entry.timing.event.start == start)
+        and (end is None or entry.timing.event.end == end)
+    )
+    return next(matches, None) is not None and next(matches, None) is None
 
 
 def _layout_reviews(payload):
@@ -346,6 +348,17 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
             dismissed_native.add(tuple(review.get(key) for key in
                 ("evidence", "category_key", "start", "end")))
 
+    def day_entries(day):
+        nonlocal work_calendar
+        if work_calendar is None:
+            work_calendar = load_work_calendar()
+        local = date.fromisoformat(day)
+        window = Span(local_at(local), local_at(local + timedelta(days=1)))
+        return [entry for entry in private_events(read_calendar(connection, window), window, work_calendar)
+                if entry.timing.event.start.astimezone(MOSCOW).date() == local]
+
+    work_calendar = None
+
     def queue_review(kind, proposal):
         active_reviews.add(_hash([kind, _identity(proposal)]))
         return _queue(connection, source, kind, proposal)
@@ -355,16 +368,20 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
     for cell, candidates in recognize_changed_cells(connection, payload, source, catalog):
         if not candidates:
             clear_days[cell["date"]] = cell.get("render_fingerprint") or _hash(cell)
+        day_schedule = None
         for candidate in candidates:
             if candidate.status == "vacation":
                 marked_days.add(cell["date"])
                 continue
-            if candidate.status == "marker" and (
-                not candidate.blocking or _regular_day(
-                    connection, categories[candidate.category_key].id, date.fromisoformat(cell["date"]),
-                )
-            ):
+            if candidate.status == "marker" and not candidate.blocking:
                 continue
+            if (candidate.category_key is not None and candidate.status != "recognized"
+                    and candidate.reason in {"missing_time", "missing_or_ambiguous_time", "missing_duration",
+                                             "ocr_partial", "ocr_complete", "native_review_complete"}):
+                if day_schedule is None:
+                    day_schedule = day_entries(cell["date"])
+                if _candidate_is_duplicate(candidate, day_schedule):
+                    continue
             if candidate.status != "recognized":
                 review = dict(date=cell["date"], reason=candidate.reason, evidence=candidate.evidence_fingerprint)
                 kind = "review"
@@ -516,7 +533,8 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
             exact = any(entry.timing.event.start == datetime.fromisoformat(proposal["start"]) and
                         entry.timing.event.end == datetime.fromisoformat(proposal["end"])
                         for entry in same_day_manual)
-            report["pending"] += _queue(connection, source, "review" if exact else "add", proposal)
+            if not exact:
+                report["pending"] += _queue(connection, source, "add", proposal)
             continue
         matching = [entry for entry in occurrences if entry.ref.startswith("r:") and entry.category_key == proposal["category_key"] and
                     entry.timing.event.start == datetime.fromisoformat(proposal["start"]) and

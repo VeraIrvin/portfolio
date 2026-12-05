@@ -234,6 +234,9 @@ def _card(connection, row, categories, catalog):
                 action = 'delete'
     if action:
         section = 'ready'
+    if (row.kind == 'review' and start is None and category is None
+            and reason in ('unknown_graphics', 'ocr_unavailable', 'ocr_deferred', 'ocr_uncertain')):
+        section = 'diagnostic'
     label = _REASONS.get(reason, 'Требуется ручная проверка. Расписание сохранено.')
     if start is not None and end is None and reason == 'unknown_or_ambiguous_category':
         label = 'Не определено время окончания.'

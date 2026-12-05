@@ -265,7 +265,7 @@ def test_exact_manual_oneoff_is_not_duplicated_or_adopted(planner):
         connection.execute(delete(objects))
     result = run(engine, cell(), version="v2")
     assert result["added"] == 0
-    assert result["pending"] == 1
+    assert result["pending"] == 0
     with engine.connect() as connection:
         assert connection.execute(select(objects)).all() == []
         assert connection.execute(select(events)).one().event_start == datetime(2026, 2, 2, 9)
@@ -354,6 +354,41 @@ def test_approved_sticker_needs_no_time_on_matching_routine_day(planner, tmp_pat
         proposal = json.loads(connection.scalar(select(pending.c.proposal)))
         assert proposal["date"] == "2026-02-03" and proposal["reason"] == "missing_time"
         assert connection.execute(select(events)).first() is None
+
+
+@pytest.mark.parametrize("clock", ["", " 10:00–11:00", " 10:00–12:00", " 11:00–12:00"])
+def test_ocr_duplicate_supersedes_stale_review_but_keeps_changed_time(planner, clock):
+    from app.planner_recognition import sanitize_ocr
+
+    database, engine = planner
+    value = cell(text="")
+    value["graphics"] = [{"kind": "fill-image", "fingerprint": "synthetic"}]
+    assert run(engine, value)["pending"] == 1
+    value["ocr"] = sanitize_ocr(["Lesson" + clock])
+    expected = int(clock in (" 10:00–12:00", " 11:00–12:00"))
+    assert run(engine, value, version="v2")["pending"] == expected
+    with engine.connect() as connection:
+        assert connection.scalar(select(pending.c.state).where(pending.c.id == 1)) == "superseded"
+        assert connection.execute(select(events.c.id)).first() is None
+        assert connection.execute(select(exceptions.c.rule_key)).first() is None
+    assert (list_pending(database) == "Нет ожидающих предложений.") is (not expected)
+
+
+def test_sticker_does_not_duplicate_a_cancelled_routine(planner, tmp_path, monkeypatch):
+    database, engine = planner
+    config = tmp_path / "synthetic-stickers.json"
+    signature = "c" * 64
+    config.write_text(json.dumps({"lesson": [signature]}))
+    monkeypatch.setenv("SCHEDULE_PLANNER_STICKERS_FILE", str(config))
+    owner = OwnerService(database, load_work_calendar())
+    try:
+        action = Cancel("r:weekly:2026-02-02")
+        owner.apply(action, expected=owner.preview(action).revision)
+    finally:
+        owner.close()
+    value = cell(text="")
+    value["graphics"] = [{"kind": "fill-image", "fingerprint": signature}]
+    assert run(engine, value)["pending"] == 1
 
 
 def test_cell_diff_limits_recognition_to_changes_and_neighbors(planner, monkeypatch):
@@ -552,11 +587,14 @@ def test_ocr_approval_cannot_override_existing_calendar(planner, existing):
             if existing == "cancelled":
                 connection.execute(update(events).values(cancelled=True))
     value = ocr_cell(["Lesson 12:00"] if existing == "recurrence" else None)
-    run(engine, value)
-    with engine.connect() as connection:
-        item = connection.execute(select(pending)).one()
-    with pytest.raises(OwnerError):
-        resolve_pending(database, item.id, "approve")
+    report = run(engine, value)
+    if existing == "duplicate":
+        assert report["pending"] == report["new_pending"] == 0
+    else:
+        with engine.connect() as connection:
+            item = connection.execute(select(pending)).one()
+        with pytest.raises(OwnerError):
+            resolve_pending(database, item.id, "approve")
     with engine.connect() as connection:
         assert len(connection.execute(select(events)).all()) == (0 if existing == "recurrence" else 1)
 
