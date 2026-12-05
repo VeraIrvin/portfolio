@@ -29,7 +29,11 @@ from app.calendar_domain import MOSCOW, Span, local_at
 from app.meeting_requests import MeetingError
 from app.owner_text import HELP, TIME_INTERVAL_PATTERN, Parsed, event_text, pages, parse
 from app.owner_types import AddEvent, AddEvents, OwnerError
-from app.planner_review import MissingReviewTime, labeled_review_text
+from app.planner_review import (
+    MissingReviewTime,
+    labeled_review_text,
+    review_needs_decision,
+)
 
 if TYPE_CHECKING:
     from app.meeting_requests import MeetingRequest, MeetingRequests
@@ -188,7 +192,7 @@ def build_dispatcher(
         if planner_reviews is None:
             await send(message, "Проверка расписания временно недоступна.")
             return
-        for section in ("ready", "clarify", "import"):
+        for section in ("ready", "clarify"):
             card = await asyncio.to_thread(planner_reviews.browse, section, now=clock())
             if card is not None:
                 await review_card(message, card)
@@ -330,7 +334,7 @@ def build_dispatcher(
                 await show_review(message)
             elif len(values) in (2, 3) and re.fullmatch(r"[1-9][0-9]{0,17}", values[1]):
                 card = await asyncio.to_thread(planner_reviews.card, int(values[1]))
-                if card is None:
+                if card is None or not review_needs_decision(card):
                     raise OwnerError("Карточка уже обработана или не найдена.")
                 if len(values) == 2:
                     await review_card(message, card)
@@ -557,7 +561,7 @@ def build_dispatcher(
                 return
             try:
                 card = await asyncio.to_thread(planner_reviews.card, int(match[2]))
-                if card is None or _review_key(card.key) != match[3]:
+                if card is None or not review_needs_decision(card) or _review_key(card.key) != match[3]:
                     await close_buttons(message)
                     await send(message, "Карточка изменилась. Откройте /pending заново.")
                 elif match[1] == "dismiss":

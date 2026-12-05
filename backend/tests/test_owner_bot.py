@@ -829,20 +829,34 @@ def test_pending_falls_back_to_unresolved_entries_or_reports_empty(section, entr
         reviews = Reviews()
         reviews.item.section = section
         reviews.item.action = "approve" if section == "ready" else None
+        reviews.item.can_edit = section in {"ready", "clarify"}
         _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
         if entry == "command":
             await feed(bot, dispatcher, message=message("/pending"))
         else:
             await feed(bot, dispatcher, callback_query=callback("menu:pending"))
-        selected = ["ready", "clarify", "import"]
-        expected = selected[:selected.index(section) + 1] if section else selected
+        selected = ["ready", "clarify"]
+        expected = selected[:selected.index(section) + 1] if section in selected else selected
         assert reviews.browsed == [(value, None, 1) for value in expected]
-        if section:
+        if section in selected:
             assert "Почему ожидает:" in sent(session)[-1].text
             assert sent(session)[-1].protect_content is True
         else:
             assert sent(session)[-1].text == "Нет ожидающих предложений."
             assert sent(session)[-1].reply_markup is None
+    asyncio.run(scenario())
+
+
+def test_direct_pending_command_cannot_reopen_blank_card():
+    async def scenario():
+        reviews = Reviews()
+        reviews.item.action = None
+        reviews.item.start = reviews.item.end = reviews.item.title = None
+        reviews.item.has_visible_note = False
+        _, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, message=message(f"/pending {reviews.item.id}"))
+        assert sent(session)[-1].text == "Карточка уже обработана или не найдена."
+        assert sent(session)[-1].reply_markup is None
     asyncio.run(scenario())
 
 

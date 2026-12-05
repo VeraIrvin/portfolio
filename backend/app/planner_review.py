@@ -234,9 +234,6 @@ def _card(connection, row, categories, catalog):
                 action = 'delete'
     if action:
         section = 'ready'
-    if (row.kind == 'review' and start is None and category is None
-            and reason in ('unknown_graphics', 'ocr_unavailable', 'ocr_deferred', 'ocr_uncertain')):
-        section = 'diagnostic'
     label = _REASONS.get(reason, 'Требуется ручная проверка. Расписание сохранено.')
     if start is not None and end is None and reason == 'unknown_or_ambiguous_category':
         label = 'Не определено время окончания.'
@@ -252,6 +249,12 @@ def _card(connection, row, categories, catalog):
                       row.source == 'planner' and section != 'import' and len(day) == 10,
                       proposal.get('time_source'), proposal.get('duration_source'),
                       reason == 'unresolved_native_note')
+
+
+def review_needs_decision(card: ReviewCard) -> bool:
+    return card.action is not None or (
+        card.can_edit and (card.start is not None or card.title is not None or card.has_visible_note)
+    )
 
 
 def _upcoming(card, now):
@@ -288,10 +291,11 @@ class PlannerReviews:
 
     def browse(self, section: str, current: int | None = None, direction: int = 1,
                *, now: datetime | None = None) -> ReviewCard | None:
-        if section not in ('ready', 'clarify', 'import') or direction not in (-1, 1):
+        if section not in ('ready', 'clarify') or direction not in (-1, 1):
             raise OwnerError('Выберите раздел предложений.')
         now = (now or datetime.now(MOSCOW)).astimezone(MOSCOW)
-        cards = [card for card in self._cards() if card.section == section and _upcoming(card, now)]
+        cards = [card for card in self._cards()
+                 if card.section == section and review_needs_decision(card) and _upcoming(card, now)]
         cards.sort(key=lambda card: (card.date, card.start.isoformat() if card.start else '', card.id))
         if not cards:
             return None
@@ -303,10 +307,7 @@ class PlannerReviews:
     def notification(self, first: int, last: int, *, now: datetime | None = None) -> ReviewCard | None:
         now = (now or datetime.now(MOSCOW)).astimezone(MOSCOW)
         cards = (card for card in self._cards(first=first, last=last)
-                 if _upcoming(card, now) and (
-                     card.section == 'ready' or
-                     (card.section == 'clarify' and card.can_edit
-                      and (card.start is not None or card.title is not None or card.has_visible_note))))
+                 if review_needs_decision(card) and _upcoming(card, now))
         return min(cards, key=lambda card: (card.section != 'ready', card.date,
                    card.start.isoformat() if card.start else '', card.id), default=None)
 

@@ -31,7 +31,7 @@ from app.calendar_store import metadata, stored
 from app.db import create_db_engine
 from app.planner_reconcile import _catalog
 from app.planner_reconcile import pending as planner_pending
-from app.planner_review import _card, _upcoming
+from app.planner_review import _card, _upcoming, review_needs_decision
 
 notices = Table(
     "drive_notices", metadata,
@@ -97,12 +97,7 @@ def _actionable(connection: Connection, item: int, now: datetime) -> bool:
         return False
     categories, catalog = _catalog(connection)
     card = _card(connection, row, categories, catalog)
-    return _upcoming(card, now.astimezone(MOSCOW)) and (
-        card.section == "ready" or (
-            card.section == "clarify" and card.can_edit
-            and (card.start is not None or card.title is not None or card.has_visible_note)
-        )
-    )
+    return review_needs_decision(card) and _upcoming(card, now.astimezone(MOSCOW))
 
 
 def _expand_legacy(connection: Connection) -> None:

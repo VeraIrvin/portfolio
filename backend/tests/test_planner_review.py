@@ -65,7 +65,7 @@ def ready(engine, day='2098-06-11'):
 def test_navigation_sections_and_upcoming_priority(review):
     service, engine = review
     diagnostic = queue(engine, day='2098-06', reason='unknown_layout')
-    unclear = queue(engine)
+    unclear = queue(engine, title='Synthetic')
     later = ready(engine, '2098-06-13')
     earlier = ready(engine)
     past = ready(engine, '2098-06-09')
@@ -73,10 +73,9 @@ def test_navigation_sections_and_upcoming_priority(review):
     assert service.browse('ready', earlier.id, now=NOW).id == later.id
     assert service.browse('ready', earlier.id, -1, now=NOW).id == later.id
     assert service.browse('clarify', now=NOW).id == unclear.id
-    assert service.browse('import', now=NOW).id == diagnostic.id
     assert service.card(past.id).id == past.id
     assert service.notification(diagnostic.id, past.id, now=NOW).id == earlier.id
-    assert service.notification(diagnostic.id, unclear.id, now=NOW) is None
+    assert service.notification(diagnostic.id, unclear.id, now=NOW).id == unclear.id
 
 
 @pytest.mark.parametrize('reason', ['unknown_graphics', 'ocr_unavailable', 'ocr_deferred', 'ocr_uncertain'])
@@ -85,7 +84,6 @@ def test_unreadable_graphic_is_not_an_owner_review_card(review, reason):
     graphic = queue(engine, reason=reason)
     item = queue(engine, day='2098-06-12', reason='unresolved_native_note')
     assert service.browse('clarify', now=NOW).id == item.id
-    assert service.browse('import', now=NOW) is None
     assert service.notification(graphic.id, graphic.id, now=NOW) is None
 
 
@@ -137,11 +135,13 @@ def test_notification_skips_future_blank_month_and_unsafe_input(review):
     last = queue(engine, day='2098-07-03', reason='unsupported_instruction',
                  title='Synthetic', start='2098-07-03T16:00:00+03:00')
     assert service.notification(first.id, last.id, now=NOW) is None
+    assert service.browse('ready', now=NOW) is None
+    assert service.browse('clarify', now=NOW) is None
 
 
 def test_date_only_cards_use_moscow_day(review):
     service, engine = review
-    row = queue(engine, day='2098-06-11')
+    row = queue(engine, day='2098-06-11', reason='unresolved_native_note')
     assert service.browse('clarify', now=datetime.fromisoformat('2098-06-10T22:00:00+00:00')).id == row.id
     assert service.browse('clarify', now=datetime.fromisoformat('2098-06-11T22:00:00+00:00')) is None
 
