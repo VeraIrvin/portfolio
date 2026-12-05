@@ -62,7 +62,7 @@ class CategoryInput(PrivateModel):
     after: Minutes | None = 0
 
     def spec(self) -> CategorySpec:
-        return CategorySpec(self.color.upper(), self.blocking, self.duration, self.before, self.after)
+        return CategorySpec(self.color.upper(), self.blocking, self.duration)
 
 
 class RoutineInput(PrivateModel):
@@ -144,7 +144,7 @@ def initialize(connection: Connection, config: InitialCalendar) -> None:
     for item in config.categories:
         ids[item.key] = connection.execute(insert(category_table).values(
             slug=item.key, name=item.name, public_color=catalog[item.key].color,
-            blocking=item.blocking, duration=item.duration, before=item.before, after=item.after,
+            blocking=item.blocking, duration=item.duration, before=0, after=0,
         )).inserted_primary_key[0]
         names = {" ".join(value.casefold().split()) for value in (item.key, item.name, *item.aliases)}
         if "" in names:
@@ -154,9 +154,6 @@ def initialize(connection: Connection, config: InitialCalendar) -> None:
         ])
     by_rule = {item.key: item.category for item in config.routines}
     for item in config.routines:
-        category = catalog[item.category]
-        if category.before is None or category.after is None:
-            raise ValueError("Recurring travel buffers must be explicit")
         connection.execute(insert(routines).values(
             key=item.key, category_id=ids[item.category],
             weekday_mask=sum(1 << day for day in item.weekdays), start=item.start, end=item.end,

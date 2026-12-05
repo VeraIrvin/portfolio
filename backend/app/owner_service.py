@@ -32,7 +32,6 @@ from sqlalchemy.exc import IntegrityError
 from app.calendar_domain import (
     DAY,
     MOSCOW,
-    TRIP_BUFFER,
     CategorySpec,
     EventTiming,
     Span,
@@ -42,8 +41,6 @@ from app.calendar_domain import (
     private_events,
 )
 from app.calendar_store import (
-    DEFAULT_AFTER,
-    DEFAULT_BEFORE,
     DEFAULT_END,
     _instant,
     calendar_settings,
@@ -64,6 +61,7 @@ from app.db import Category, create_db_engine
 from app.owner_types import (
     Action,
     AddEvent,
+    AddEvents,
     Cancel,
     CancelRoutine,
     CategoryDraft,
@@ -135,12 +133,14 @@ def _spec(row) -> CategorySpec:
 
 
 def _defaults(row) -> dict:
-    return {key: getattr(row, key) for key in ("duration", "before", "after")}
+    return dict(duration=row.duration, before=0, after=0)
 
 
 def _describe(span: Span) -> str:
-    return (f"{span.start.astimezone(MOSCOW):%d.%m.%Y %H:%M} — "
-            f"{span.end.astimezone(MOSCOW):%d.%m.%Y %H:%M} МСК")
+    weekdays = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+    start, end = span.start.astimezone(MOSCOW), span.end.astimezone(MOSCOW)
+    return (f"{weekdays[start.weekday()]} {start:%d.%m.%Y %H:%M} — "
+            f"{weekdays[end.weekday()]} {end:%d.%m.%Y %H:%M} МСК")
 
 
 def _where(table, row):
@@ -210,7 +210,7 @@ class OwnerService:
         return [OwnerCategory(
             key=row.slug, name=row.name, color=row.public_color,
             aliases=tuple(sorted(by_category.get(row.id, ()))), duration=row.duration,
-            before=row.before, after=row.after, blocking=row.blocking,
+            before=0, after=0, blocking=row.blocking,
         ) for row in connection.execute(select(Category).order_by(Category.slug))]
 
     def catalog(self) -> list[OwnerCategory]:
@@ -242,7 +242,7 @@ class OwnerService:
             start, end = _instant(row.departure), _instant(row.arrival)
             result.append(OwnerEntry(
                 f"t{row.id}", row.name,
-                EventTiming(Span(start, end), Span(start - TRIP_BUFFER, end + TRIP_BUFFER)),
+                EventTiming(Span(start, end), Span(start, end)),
                 row.slug, row.blocking,
             ))
         return result
@@ -294,11 +294,10 @@ class OwnerService:
                 or not draft.name.strip() or len(draft.name) > 256
                 or not re.fullmatch(r"#[0-9a-fA-F]{6}", draft.color)):
             raise OwnerError("Проверьте ключ, название и цвет категории.")
-        for key in ("duration", "before", "after"):
-            value = getattr(draft, key)
-            if value is not None and (type(value) is not int or not (0 <= value <= 1440)
-                                      or (key == "duration" and value == 0)):
-                raise OwnerError("Проверьте длительность и буферы категории.")
+        if draft.duration is not None and (
+            type(draft.duration) is not int or not 0 < draft.duration <= 1440
+        ):
+            raise OwnerError("Проверьте длительность категории.")
         own = connection.execute(select(Category).where(Category.slug == draft.key)).one_or_none()
         keys = {_normalize(draft.key), _normalize(draft.name), *map(_normalize, draft.aliases)}
         if "" in keys:
@@ -318,7 +317,7 @@ class OwnerService:
                 routines.c.category_id == own.id, routines.c.category_defaults.is_(None),
             ).values(category_defaults=json.dumps(_defaults(own))))
         values = dict(slug=draft.key, name=draft.name.strip(), public_color=draft.color.upper(),
-                      blocking=draft.blocking, duration=draft.duration, before=draft.before, after=draft.after)
+                      blocking=draft.blocking, duration=draft.duration, before=0, after=0)
         if own:
             category_id = own.id
             connection.execute(update(Category).where(Category.id == category_id).values(**values))
@@ -330,8 +329,6 @@ class OwnerService:
         if apply_existing:
             now = self.clock().astimezone(UTC)
             for rule in connection.execute(select(routines).where(routines.c.category_id == category_id)).all():
-                if new.before is None or new.after is None:
-                    raise OwnerError("Для изменения повторений укажите буферы до и после события.")
                 baseline, history = rule_defaults(rule.category_defaults)
                 history = [item for item in history if datetime.fromisoformat(item[0]) < now]
                 history.append((now.isoformat(), _defaults(new)))
@@ -359,8 +356,6 @@ class OwnerService:
         return self._timing(category, Times(
             _instant(row.event_start),
             None if row.timing_mask & DEFAULT_END and category.duration is not None else _instant(row.event_end),
-            None if row.timing_mask & DEFAULT_BEFORE and category.before is not None else _instant(row.busy_start),
-            None if row.timing_mask & DEFAULT_AFTER and category.after is not None else _instant(row.busy_end),
         ))
 
     def _timing(self, category: CategorySpec, times: Times):
@@ -368,7 +363,7 @@ class OwnerService:
             return event_timing(category, times.start, end=times.end,
                                 busy_start=times.busy_start, busy_end=times.busy_end)
         except (ValueError, OverflowError) as error:
-            raise OwnerError("Уточните длительность, время начала/окончания и дорогу до/после события.") from error
+            raise OwnerError("Уточните длительность и время начала/окончания события.") from error
 
 
     def _target(self, connection, ref: str):
@@ -393,7 +388,7 @@ class OwnerService:
                 ).order_by(exceptions.c.manual.desc())).first()
                 window = Span(local_at(day) - 2 * DAY, local_at(day) + 3 * DAY)
                 if override is not None and override.event_start is not None:
-                    window = Span(_instant(override.busy_start), _instant(override.busy_end))
+                    window = Span(_instant(override.event_start), _instant(override.event_end))
                 if any(entry.ref == ref for entry in self._entries(connection, window)):
                     category = connection.execute(select(Category).where(Category.id == rule.category_id)).one()
                     if rule.category_defaults:
@@ -428,6 +423,18 @@ class OwnerService:
 
     def _execute(self, connection, action: Action) -> tuple[str, bool, list[Span], set[str]]:
         """Return result, intrinsic confirmation, affected windows and overlap exclusions."""
+        if isinstance(action, AddEvents):
+            if not action.events:
+                raise OwnerError("Укажите хотя бы одно событие.")
+            texts, windows, excluded = [], [], set()
+            confirmation = False
+            for event in action.events:
+                text, intrinsic, affected, refs = self._execute(connection, event)
+                texts.append(text)
+                confirmation |= intrinsic
+                windows.extend(affected)
+                excluded.update(refs)
+            return "\n".join(texts), confirmation, windows, excluded
         if isinstance(action, AddEvent):
             if not action.title.strip() or len(action.title) > 256:
                 raise OwnerError("Укажите название события (до 256 символов).")
@@ -444,14 +451,20 @@ class OwnerService:
                 category = (self._category(connection, action.category) if action.category
                             else ensure_default_category(connection))
             timing = self._timing(_spec(category), action.times)
+            for entry in self._entries(connection, timing.event):
+                if entry.timing.event == timing.event and (
+                    _normalize(entry.title) == _normalize(action.title)
+                    or entry.ref.startswith("r:") and entry.category == category.slug
+                ):
+                    return (f"Уже есть {entry.ref}: {_describe(timing.event)}.",
+                            confirmation, [], {entry.ref})
             event_id = connection.execute(insert(events).values(
                 category_id=category.id, title=action.title.strip(), cancelled=False,
                 timing_mask=default_timing_mask(action.times),
                 **timing_values(timing),
             )).inserted_primary_key[0]
-            return (f"Добавлено e{event_id}: {_describe(timing.event)}. "
-                    f"Занятость: {_describe(timing.busy)}.",
-                    confirmation, [timing.busy], {f"e{event_id}"})
+            return (f"Добавлено e{event_id}: {_describe(timing.event)}.",
+                    confirmation, [timing.event], {f"e{event_id}"})
         if isinstance(action, (Move, Cancel)):
             table, target, category = self._target(connection, action.ref)
             if isinstance(action, Cancel):
@@ -463,7 +476,7 @@ class OwnerService:
             if action.title is not None and (not action.title.strip() or len(action.title) > 256):
                 raise OwnerError("Укажите непустое название (до 256 символов).")
             if table is trips:
-                if action.times.end is None or action.times.busy_start or action.times.busy_end or action.title:
+                if action.times.end is None or action.title:
                     raise OwnerError("Для поездки укажите только точные отправление и возвращение.")
                 try:
                     away = Span(action.times.start, action.times.end)
@@ -486,13 +499,13 @@ class OwnerService:
                 if action.title is not None:
                     values["title"] = action.title.strip()
                 connection.execute(update(events).where(events.c.id == target.id).values(**values))
-            return (f"Изменено {action.ref}: {_describe(timing.event)}. "
-                    f"Занятость: {_describe(timing.busy)}.", False, [timing.busy], {action.ref})
+            return (f"Изменено {action.ref}: {_describe(timing.event)}.",
+                    False, [timing.event], {action.ref})
         if isinstance(action, SetCategory):
             blocking_change = self._blocking_change(connection, action.draft)
             self._save_category(connection, action.draft, action.apply_existing)
             return ("Категория сохранена. " + ("Изменены существующие записи." if action.apply_existing
-                    else "Новые значения длительности и дороги — только для будущих добавлений."),
+                    else "Новая длительность — только для будущих добавлений."),
                     action.apply_existing or blocking_change, [], set())
         if isinstance(action, SetRoutine):
             rule = action.rule
@@ -556,7 +569,7 @@ class OwnerService:
                             else ensure_default_category(connection, trip=True))
             if not category.blocking:
                 raise OwnerError("Категория поездки должна блокировать время.")
-            period = Span(action.away.start - TRIP_BUFFER, action.away.end + TRIP_BUFFER)
+            period = action.away
             values = dict(category_id=category.id, departure=stored(action.away.start),
                           arrival=stored(action.away.end), cancelled=False)
             if action.ref:
@@ -565,26 +578,14 @@ class OwnerService:
             else:
                 trip_id = connection.execute(insert(trips).values(**values)).inserted_primary_key[0]
                 ref = f"t{trip_id}"
-            return (f"Поездка {ref}: {_describe(action.away)} "
-                    "(буфер: по 24 часа до и после).", True, [period], {ref})
+            return (f"Поездка {ref}: {_describe(action.away)}.", True, [period], {ref})
         raise OwnerError("Операция не поддерживается.")
 
     def _evaluate(self, connection, action: Action) -> tuple[str, bool]:
-        text, confirmation, windows, excluded = self._execute(connection, action)
-        overlaps = False
-        for window in windows:
-            entries = self._entries(connection, window)
-            targets = [entry for entry in entries if entry.ref in excluded and entry.blocking]
-            if any(target.timing.busy.overlaps(other.timing.busy)
-                   for target in targets for other in entries
-                   if other.ref not in excluded and other.blocking):
-                overlaps = True
-                break
-        if overlaps:
-            text += " Есть пересечение занятости; требуется подтверждение."
-        elif confirmation:
+        text, confirmation, _, _ = self._execute(connection, action)
+        if confirmation:
             text += " Требуется подтверждение."
-        return text, confirmation or overlaps
+        return text, confirmation
 
     def preview(self, action: Action) -> Preview:
         try:
@@ -610,7 +611,7 @@ class OwnerService:
                 after = self._rows(connection)
                 before_changed, after_changed = self._diff(before, after)
                 if not before_changed and not after_changed:
-                    raise OwnerError("Изменений нет.")
+                    return Receipt(0, text)
                 change_id = connection.execute(insert(changes).values(
                     created_at=stored(self.clock()), after_revision=self._revision(connection),
                     before_rows=_encode(before_changed), after_rows=_encode(after_changed), undone=False,

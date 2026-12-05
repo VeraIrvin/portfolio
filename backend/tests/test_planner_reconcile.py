@@ -69,8 +69,27 @@ def test_semantic_identity_ignores_cell_hash_and_uses_moscow(planner):
     with engine.connect() as connection:
         event = connection.execute(select(events)).one()
         assert event.event_start == datetime(2026, 2, 2, 9)
-        assert event.busy_start == datetime(2026, 2, 2, 8, 50)
-        assert event.busy_end == datetime(2026, 2, 2, 10, 15)
+        assert event.busy_start == event.event_start
+        assert event.busy_end == event.event_end
+
+
+def test_legacy_margins_preserve_import_identity(planner):
+    from app.planner_reconcile import _hash, _json
+
+    _, engine = planner
+    run(engine, cell())
+    with engine.begin() as connection:
+        obj = connection.execute(select(objects)).one()
+        proposal = json.loads(obj.proposal)
+        proposal.update(before=10, after=15)
+        signature = _hash(proposal)
+        connection.execute(update(objects).where(objects.c.id == obj.id).values(
+            proposal=_json(proposal), signature=signature))
+        connection.execute(update(Category).where(Category.slug == "sample").values(before=None, after=999))
+    assert run(engine, cell(), version="policy-8") == dict(
+        added=0, updated=0, pending=0, conflicts=0, new_pending=0)
+    with engine.connect() as connection:
+        assert connection.scalar(select(objects.c.signature)) == signature
 
 
 def test_transaction_rollback_includes_identity_and_pending(planner):
@@ -377,7 +396,7 @@ def test_native_text_next_to_separate_raster_automatically_publishes_busy(planne
             assert connection.execute(select(events)).one().event_start == datetime(2026, 2, 2, 9)
         public = client.get(route)
         added, = [item for item in public.json()["busy"] if item not in baseline]
-        assert added["label"] == "Busy" and added["start"].startswith("2026-02-02T11:50")
+        assert added["label"] == "Busy" and added["start"].startswith("2026-02-02T12:00")
         assert "Synthetic" not in public.text
         repeated = run(engine, value, version="v2")
         assert repeated["added"] == repeated["updated"] == repeated["pending"] == 0

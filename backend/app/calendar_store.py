@@ -20,7 +20,6 @@ from sqlalchemy.engine import Connection
 
 from app.calendar_domain import (
     DAY,
-    TRIP_BUFFER,
     CalendarInputs,
     CategorySpec,
     Event,
@@ -133,23 +132,15 @@ def _instant(value: datetime) -> datetime:
 
 
 def _timing(row) -> EventTiming:
-    return EventTiming(
-        Span(_instant(row.event_start), _instant(row.event_end)),
-        Span(_instant(row.busy_start), _instant(row.busy_end)),
-    )
+    interval = Span(_instant(row.event_start), _instant(row.event_end))
+    return EventTiming(interval, interval)
 
 
 DEFAULT_END = 1
-DEFAULT_BEFORE = 2
-DEFAULT_AFTER = 4
 
 
 def default_timing_mask(times) -> int:
-    return (
-        (DEFAULT_END if times.end is None else 0)
-        | (DEFAULT_BEFORE if times.busy_start is None else 0)
-        | (DEFAULT_AFTER if times.busy_end is None else 0)
-    )
+    return DEFAULT_END if times.end is None else 0
 
 
 def timing_values(timing: EventTiming | None) -> dict:
@@ -157,7 +148,7 @@ def timing_values(timing: EventTiming | None) -> dict:
         return dict.fromkeys(("event_start", "event_end", "busy_start", "busy_end"))
     return dict(
         event_start=stored(timing.event.start), event_end=stored(timing.event.end),
-        busy_start=stored(timing.busy.start), busy_end=stored(timing.busy.end),
+        busy_start=stored(timing.event.start), busy_end=stored(timing.event.end),
     )
 
 
@@ -212,7 +203,7 @@ def read_calendar(connection: Connection, window: Span) -> CalendarInputs:
                 row.title, names[row.category_id][0],
             )
             for row in connection.execute(select(events).where(and_(
-                events.c.cancelled.is_(False), events.c.busy_start < end, events.c.busy_end > start,
+                events.c.cancelled.is_(False), events.c.event_start < end, events.c.event_end > start,
             )))
         ),
         trips=tuple(
@@ -222,8 +213,8 @@ def read_calendar(connection: Connection, window: Span) -> CalendarInputs:
             )
             for row in connection.execute(select(trips).where(
                 trips.c.cancelled.is_(False),
-                trips.c.departure < end + TRIP_BUFFER + DAY,
-                trips.c.arrival > start - TRIP_BUFFER - DAY,
+                trips.c.departure < end + DAY,
+                trips.c.arrival > start - DAY,
             ))
         ),
         vacations=frozenset(connection.execute(select(vacations.c.day)).scalars()),

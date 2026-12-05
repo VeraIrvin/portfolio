@@ -3,11 +3,11 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import update
+from sqlalchemy import insert, update
 
 from app import calendar_api
 from app.calendar_admin import InitialCalendar, initialize
-from app.calendar_store import calendar_settings
+from app.calendar_store import calendar_settings, events, stored, trips
 from app.config import Settings
 from app.db import create_db_engine
 from app.main import create_app
@@ -106,3 +106,31 @@ def test_absent_or_paused_schedule_cannot_look_free(sandbox) -> None:
     paused = client.get(API)
     assert paused.status_code == 503
     assert paused.json() == absent.json()
+
+
+def test_legacy_event_and_trip_occupancy_uses_actual_intervals(sandbox):
+    client, database = sandbox
+    provision(database)
+    engine = create_db_engine(database)
+    try:
+        with engine.begin() as connection:
+            connection.execute(insert(events).values(
+                category_id=1, title="Synthetic legacy", cancelled=False,
+                event_start=datetime(2028, 1, 2, 9), event_end=datetime(2028, 1, 2, 10),
+                busy_start=datetime(2028, 1, 2, 8), busy_end=datetime(2028, 1, 2, 11),
+            ))
+            connection.execute(insert(trips).values(
+                category_id=1,
+                departure=stored(datetime.fromisoformat("2028-01-03T12:00+03:00")),
+                arrival=stored(datetime.fromisoformat("2028-01-03T13:00+03:00")),
+            ))
+        response = client.get(API, params={
+            "from": "2028-01-02T09:00+03:00", "to": "2028-01-04T14:00+03:00",
+        })
+        assert response.json()["busy"] == [
+            {"start": f"{day}T12:00:00+03:00", "end": f"{day}T13:00:00+03:00",
+             "label": "Busy", "color": "#ABCDEF"}
+            for day in ("2028-01-02", "2028-01-03")
+        ]
+    finally:
+        engine.dispose()

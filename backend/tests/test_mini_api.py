@@ -93,7 +93,7 @@ def test_calendar_crud_stale_apply_and_undo(private_api):
     assert client.get(API + "/calendar?date=2027-01-04", headers=headers).json()["entries"] == []
     assert client.post(API + "/actions/undo", json={"change_id": cancelled["change_id"]}, headers=headers).status_code == 200
     restored, = client.get(API + "/calendar?date=2027-01-04", headers=headers).json()["entries"]
-    assert datetime.fromisoformat(restored["timing"]["event"]["start"]).hour == 11  # UTC, corresponding to 14:00 Moscow
+    assert datetime.fromisoformat(restored["timing"]["start"]).hour == 11  # UTC, corresponding to 14:00 Moscow
     assert client.post(API + "/actions/undo", json={"change_id": created["change_id"]}, headers=headers).status_code == 409
 
 
@@ -150,7 +150,7 @@ def test_request_actual_counter_span_stale_and_accept(private_api):
     accepted = client.post(url, json={"action": "accept", "version": changed["version"]}, headers=headers)
     assert accepted.status_code == 200 and accepted.json()["status"] == "accepted"
     entry, = client.get(API + "/calendar?date=2027-01-05", headers=headers).json()["entries"]
-    assert datetime.fromisoformat(entry["timing"]["event"]["start"]).astimezone(datetime.fromisoformat(counter["start"]).tzinfo).isoformat() == counter["start"]
+    assert datetime.fromisoformat(entry["timing"]["start"]).astimezone(datetime.fromisoformat(counter["start"]).tzinfo).isoformat() == counter["start"]
 
 
 @pytest.mark.parametrize("method,path,body", [
@@ -169,7 +169,6 @@ def test_every_domain_route_requires_real_bearer_auth(private_api, method, path,
 @pytest.mark.parametrize("action", [
     {**ADD, "surprise": "no"}, {**ADD, "times": {"start": "2027-01-04T11:00:00"}},
     {"name": "trip", "away": {"start": "2027-01-04T12:00:00+03:00", "end": "2027-01-04T11:00:00+03:00"}},
-    {"name": "category", "draft": {"key": "synthetic", "name": "Synthetic", "before": True}},
     {"name": "category", "draft": {"key": "synthetic", "name": "Synthetic", "duration": 1441}},
     {"name": "routine", "rule": {"key": "synthetic", "category": "synthetic", "weekdays": [7], "start": "09:00", "end": "10:00"}},
 ])
@@ -198,3 +197,20 @@ def test_invalid_instants_are_safe(private_api, instant):
     })
     assert response.status_code == 422
     assert response.json() == {"detail": "Проверьте параметры запроса."}
+
+
+def test_legacy_margins_are_ignored_and_not_exposed(private_api):
+    client, headers, _, _ = private_api
+    apply(client, headers, {"name": "category", "draft": {
+        "key": "synthetic", "name": "Synthetic category", "before": 90, "after": 120,
+    }})
+    apply(client, headers, {**ADD, "category": "synthetic", "times": {
+        **ADD["times"], "busy_start": "obsolete", "busy_end": "obsolete",
+    }})
+    calendar = client.get(API + "/calendar?date=2027-01-04", headers=headers).json()
+    entry, = calendar["entries"]
+    assert set(entry["timing"]) == {"start", "end"}
+    for boundary in ("start", "end"):
+        assert datetime.fromisoformat(entry["timing"][boundary]) == datetime.fromisoformat(ADD["times"][boundary])
+    category = next(item for item in calendar["categories"] if item["key"] == "synthetic")
+    assert "before" not in category and "after" not in category

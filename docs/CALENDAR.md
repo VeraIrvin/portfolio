@@ -4,11 +4,11 @@ The checked-in [example](../backend/examples/calendar.synthetic.json) is synthet
 
 ## Profile
 
-- `categories`: unique `key`, private `name`, optional `aliases` list, hexadecimal `color`, `blocking` (default true), optional `duration`, `before` and `after` in minutes. Names and aliases must resolve uniquely after case/whitespace normalization. Unspecified buffers default to zero; use explicit null if they are unknown. A timed event then requires the corresponding explicit boundary.
+- `categories`: unique `key`, private `name`, optional `aliases` list, hexadecimal `color`, `blocking` (default true), and optional `duration` in minutes. Names and aliases must resolve uniquely after case/whitespace normalization.
 - `routines`: unique `key`, `category`, `weekdays` (Monday 0 through Sunday 6), Moscow `start`/`end`. Earlier end means next day. `mode`: `regular`, `work` (honors official days off), or `transfer` (omit weekdays; runs on additional working weekends). Optional `valid_from`/`valid_through` are inclusive local dates. Vacation automatically suppresses work modes; `skip_vacation` allows explicitly suppressing another series. During actual travel, `trip_policy: overlap` suppresses overlapping occurrences and `day` suppresses the series on any calendar date touched by the trip.
-- Optional `events`: `category`, private `title`, `timing` with ISO 8601 `start` and explicit zone/offset, optional `end`, `busy_start` and `busy_end`. `cancelled` retains the event without publishing it.
+- Optional `events`: `category`, private `title`, and `timing` with an ISO 8601 `start` and optional `end`, with zones or offsets. `cancelled` retains the event without publishing it.
 - Optional `exceptions`: `routine`, `original_day`, `manual` (default true) and optional timing object `replacement`. Null replacement cancels just that occurrence. A manual record wins over a confirmed import record with the same original occurrence.
-- Optional `trips`: blocking `category` plus exact `departure` and `arrival` with zone/offset. Availability includes 24-hour buffers. `vacations` is a list of exact dates. `work_overrides` maps dates to `working`, `nonworking`, `short` or `transferred`.
+- Optional `trips`: blocking `category` plus exact `departure` and `arrival` with zone/offset. Only the trip interval counts as busy. `vacations` is a list of exact dates. `work_overrides` maps dates to `working`, `nonworking`, `short` or `transferred`.
 - `monochrome` uses one color for all published busy intervals; default false.
 
 ## Meeting requests

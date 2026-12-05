@@ -12,6 +12,7 @@ from app.migration import migration_config, upgrade_database
 from app.owner_service import OwnerService
 from app.owner_types import (
     AddEvent,
+    AddEvents,
     Cancel,
     CancelRoutine,
     CategoryDraft,
@@ -81,14 +82,12 @@ def test_original_occurrence_identity_survives_move_and_cancel(owner):
     assert owner.snapshot(window("2026-02-09T00:00", "2026-02-10T00:00"))[0].ref == "r:weekly:2026-02-09"
 
 
-def test_overlap_requires_confirmation_and_preview_never_writes(owner):
+def test_overlap_is_allowed_and_preview_never_writes(owner):
     action = AddEvent("Synthetic conflict", times("2026-02-02T10:30", "2026-02-02T12:00"), "sample")
     preview = owner.preview(action)
-    assert preview.requires_confirmation
-    with pytest.raises(OwnerError, match="подтверждение"):
-        owner.apply(action, expected=preview.revision)
+    assert not preview.requires_confirmation
     assert [entry.ref for entry in owner.snapshot(window())] == ["r:weekly:2026-02-02"]
-    receipt = owner.apply(action, expected=preview.revision, confirmed=True)
+    receipt = owner.apply(action, expected=preview.revision)
     assert receipt.change_id > 0
     assert {entry.title for entry in owner.snapshot(window())} == {"Synthetic", "Synthetic conflict"}
 
@@ -138,16 +137,16 @@ def test_category_aliases_defaults_and_explicit_apply_existing(owner):
         "sample", "Synthetic", aliases=(" Example ",), duration=90, before=30, after=40,
     )))
     original = owner.snapshot(window())[0]
-    assert original.timing.busy.start == instant("2026-02-02T09:50")
+    assert original.timing.busy.start == instant("2026-02-02T10:00")
     apply(owner, AddEvent("Synthetic alias", Times(instant("2026-02-03T12:00")), "EXAMPLE"))
     added = next(entry for entry in owner.snapshot(window()) if entry.title == "Synthetic alias")
     assert added.timing.event.end == instant("2026-02-03T13:30")
-    assert added.timing.busy.start == instant("2026-02-03T11:30")
+    assert added.timing.busy.start == instant("2026-02-03T12:00")
     action = SetCategory(CategoryDraft("sample", "Synthetic", duration=60, before=5, after=5), True)
     assert owner.preview(action).requires_confirmation
     apply(owner, action, confirmed=True)
     entries = owner.snapshot(window())
-    assert entries[0].timing.busy.start == instant("2026-02-02T09:55")
+    assert entries[0].timing.busy.start == instant("2026-02-02T10:00")
     assert next(entry for entry in entries if entry.ref == added.ref).timing.event.end == instant("2026-02-03T13:00")
 
 
@@ -162,24 +161,23 @@ def test_future_category_defaults_preserve_past_and_explicit_boundaries(owner):
         "sample", "Synthetic", duration=90, before=5, after=5,
     ), True), confirmed=True)
     entries = owner.snapshot(window(end="2026-02-10T00:00"))
-    assert entries[0].timing.busy.start == instant("2026-02-02T09:50")
+    assert entries[0].timing.busy.start == instant("2026-02-02T10:00")
     assert entries[1].timing.event.end == explicit.end
-    assert entries[1].timing.busy == Span(explicit.busy_start, explicit.busy_end)
-    assert entries[2].timing.busy.start == instant("2026-02-09T09:55")
+    assert entries[1].timing.busy == Span(explicit.start, explicit.end)
+    assert entries[2].timing.busy.start == instant("2026-02-09T10:00")
 
 
-def test_missing_duration_and_travel_errors_are_neutral_atomic(owner):
+def test_missing_duration_is_atomic_and_legacy_margins_are_ignored(owner):
     with pytest.raises(OwnerError, match="Уточните длительность"):
         owner.preview(AddEvent("Synthetic private title", Times(instant("2026-02-03T12:00"))))
     assert all(category.key != "owner-event" for category in owner.catalog())
     action = AddEvent("Synthetic one-off", times(), remember=CategoryDraft(
         "new", "Synthetic new", duration=None, before=None, after=None,
     ))
-    with pytest.raises(OwnerError, match="дорогу"):
-        owner.preview(action)
-    assert all(category.key != "new" for category in owner.catalog())
-    apply(owner, AddEvent("Synthetic one-off", times()))
-    assert any(entry.title == "Synthetic one-off" for entry in owner.snapshot(window()))
+    apply(owner, action)
+    assert any(category.key == "new" for category in owner.catalog())
+    added = next(entry for entry in owner.snapshot(window()) if entry.title == "Synthetic one-off")
+    assert added.timing.busy == added.timing.event
 
 
 def test_remember_alias_collision_rolls_back_event(owner):
@@ -197,7 +195,7 @@ def test_trip_real_spans_cancel_and_undo_restore_suppressed_routine(owner):
     receipt = apply(owner, action, confirmed=True)
     trip = owner.trips()[0]
     assert trip.timing.event == action.away
-    assert trip.timing.busy.start == instant("2026-02-01T09:00")
+    assert trip.timing.busy == action.away
     assert [entry.ref for entry in owner.snapshot(window())] == [trip.ref]
     apply(owner, SaveTrip(window("2026-02-04T09:00", "2026-02-04T12:00"), trip.ref), confirmed=True)
     assert {entry.ref for entry in owner.snapshot(window())} == {trip.ref, "r:weekly:2026-02-02"}
@@ -212,7 +210,7 @@ def test_trip_preview_flags_independent_event_and_requires_blocking_category(own
     apply(owner, AddEvent("Synthetic appointment", times(), "sample"))
     action = SaveTrip(window("2026-02-03T09:00", "2026-02-03T12:00"))
     preview = owner.preview(action)
-    assert preview.requires_confirmation and "пересечение" in preview.text
+    assert preview.requires_confirmation and "пересечение" not in preview.text
     apply(owner, action, confirmed=True)
     assert any(entry.title == "Synthetic appointment" for entry in owner.snapshot(window()))
     apply(owner, SetCategory(CategoryDraft("informational", "Synthetic marker", blocking=False)))
@@ -236,9 +234,12 @@ def test_vacation_exact_days_and_series_cancellation_preserve_manual_events(owne
     assert any(entry.title == "Synthetic independent" for entry in owner.snapshot(window()))
 
 
-def test_free_uses_busy_buffers_and_minimum_duration(owner):
+def test_free_uses_actual_intervals_and_minimum_duration(owner):
     spans = owner.free(window("2026-02-02T09:00", "2026-02-02T13:00"), 60)
-    assert spans == [window("2026-02-02T11:15", "2026-02-02T13:00")]
+    assert spans == [
+        window("2026-02-02T09:00", "2026-02-02T10:00"),
+        window("2026-02-02T11:00", "2026-02-02T13:00"),
+    ]
     with pytest.raises(OwnerError):
         owner.free(window(), 0)
 
@@ -295,6 +296,61 @@ def test_upgrade_from_calendar_migration_preserves_existing_occurrences(tmp_path
     try:
         assert service.snapshot(window())[0].ref == "r:weekly:2026-02-02"
         apply(service, SetCategory(CategoryDraft("sample", "Synthetic", duration=90, before=60, after=60)))
-        assert service.snapshot(window())[0].timing.busy.start == instant("2026-02-02T09:50")
+        assert service.snapshot(window())[0].timing.busy.start == instant("2026-02-02T10:00")
     finally:
         service.close()
+
+
+def test_multiple_dates_are_atomic_idempotent_and_undo_together(owner):
+    baseline = owner.snapshot(window())
+    action = AddEvents((
+        AddEvent("Synthetic first", times(), "sample"),
+        AddEvent("Synthetic second", times("2026-02-03T12:00", "2026-02-03T13:00"), "sample"),
+        AddEvent("Synthetic first", times(), "sample"),
+        AddEvent("Synthetic routine", times("2026-02-02T10:00", "2026-02-02T11:00"), "sample"),
+    ))
+    preview = owner.preview(action)
+    assert not preview.requires_confirmation
+    assert owner.snapshot(window()) == baseline
+    receipt = owner.apply(action, expected=preview.revision)
+    assert "пн 02.02.2026 12:00" in receipt.text
+    assert "вт 03.02.2026 12:00" in receipt.text
+    assert [(entry.title, entry.timing.event.start) for entry in owner.snapshot(window())] == [
+        ("Synthetic", instant("2026-02-02T10:00")),
+        ("Synthetic first", instant("2026-02-02T12:00")),
+        ("Synthetic second", instant("2026-02-03T12:00")),
+    ]
+    assert apply(owner, action).change_id == 0
+    owner.undo(receipt.change_id)
+    assert owner.snapshot(window()) == baseline
+
+
+def test_invalid_later_date_rolls_back_whole_batch(owner):
+    action = AddEvents((
+        AddEvent("Synthetic valid", times(), "sample"),
+        AddEvent("", times("2026-02-03T12:00", "2026-02-03T13:00"), "sample"),
+    ))
+    revision = owner.preview(AddEvent("Synthetic probe", times(), "sample")).revision
+    with pytest.raises(OwnerError, match="название"):
+        owner.apply(action, expected=revision)
+    assert [entry.ref for entry in owner.snapshot(window())] == ["r:weekly:2026-02-02"]
+
+
+def test_legacy_persisted_intervals_do_not_extend_availability(owner):
+    with owner.engine.begin() as connection:
+        connection.execute(insert(events).values(
+            category_id=1, title="Synthetic legacy", cancelled=False,
+            event_start=datetime(2026, 2, 3, 9), event_end=datetime(2026, 2, 3, 10),
+            busy_start=datetime(2026, 2, 3, 8), busy_end=datetime(2026, 2, 3, 11),
+        ))
+        connection.execute(insert(exceptions).values(
+            rule_key="weekly", original_day=date(2026, 2, 2), manual=True,
+            event_start=datetime(2026, 2, 2, 9), event_end=datetime(2026, 2, 2, 10),
+            busy_start=datetime(2026, 2, 2, 8), busy_end=datetime(2026, 2, 2, 11),
+        ))
+    for day in ("2026-02-02", "2026-02-03"):
+        before = window(f"{day}T11:00", f"{day}T12:00")
+        after = window(f"{day}T13:00", f"{day}T14:00")
+        assert owner.snapshot(before) == owner.snapshot(after) == []
+        assert owner.free(before, 60) == [before]
+        assert owner.free(after, 60) == [after]

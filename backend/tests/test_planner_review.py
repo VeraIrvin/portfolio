@@ -141,7 +141,7 @@ def test_correction_preview_never_publishes_and_confirmation_is_standalone(revie
     row = queue(engine)
     text = 'sample | 09:00 | 10:00 | 5 | 7'
     proposal = service.prepare_correction(row.id, row.key, text)
-    assert (proposal.title, proposal.before, proposal.after) == ('Synthetic', 5, 7)
+    assert (proposal.title, proposal.before, proposal.after) == ('Synthetic', 0, 0)
     with engine.connect() as connection:
         assert connection.execute(select(events)).first() is None
         assert connection.execute(select(pending.c.state)).scalar_one() == 'pending'
@@ -151,8 +151,8 @@ def test_correction_preview_never_publishes_and_confirmation_is_standalone(revie
     with engine.connect() as connection:
         event = connection.execute(select(events)).one()
         assert event.event_start == datetime(2098, 6, 11, 6)
-        assert event.busy_start == datetime(2098, 6, 11, 5, 55)
-        assert event.busy_end == datetime(2098, 6, 11, 7, 7)
+        assert event.busy_start == event.event_start
+        assert event.busy_end == event.event_end
         assert connection.execute(select(pending.c.state)).scalar_one() == 'approved'
     with engine.begin() as connection:
         reconcile(connection, {"cells": [{"date": "2098-06-11"}]}, row.source, "new-snapshot")
@@ -166,7 +166,7 @@ def test_correction_preview_never_publishes_and_confirmation_is_standalone(revie
     'arbitrary | 09:00 | 10:00', 'sample | 9:00 | 10:00',
     'sample | 09:60 | 10:00', 'sample | 23:00 | 01:00',
     'sample | 09:00 | 09:00', 'sample | 2098-06-12 09:00 | 10:00',
-    'sample | 09:00 | 10:00 | -1 | 0', 'sample | 09:00 | 10:00 | 1',
+    'sample | 09:00 | 10:00 | 1',
 ])
 def test_invalid_corrections_never_publish(review, text):
     service, engine = review
@@ -198,7 +198,7 @@ def test_stale_row_category_and_changed_proposal_rejected(review):
     with pytest.raises(OwnerError):
         service.apply_correction(row.id, row.key, 'sample | 10:00 | 11:00', preview.token)
     with engine.begin() as connection:
-        connection.execute(update(Category).where(Category.slug == 'sample').values(before=20))
+        connection.execute(update(Category).where(Category.slug == 'sample').values(duration=90))
     with pytest.raises(OwnerError):
         service.apply_correction(row.id, row.key, text, preview.token)
     refreshed = service.prepare_correction(row.id, row.key, text)
@@ -222,8 +222,8 @@ def test_missing_buffers_and_exact_unambiguous_aliases(review):
         other = connection.execute(select(Category).where(Category.slug == 'other')).one()
         connection.execute(update(Category).where(Category.id == category.id).values(before=None, after=None))
         connection.execute(insert(aliases).values(category_id=category.id, alias='synthetic alias'))
-    with pytest.raises(OwnerError):
-        service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00')
+    preview = service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00')
+    assert (preview.before, preview.after) == (0, 0)
     assert service.prepare_correction(row.id, row.key, 'Synthetic Alias | 09:00 | 10:00 | 0 | 0').title == 'Synthetic'
     with pytest.raises(OwnerError):
         service.prepare_correction(row.id, row.key, 'synthetic alias extra | 09:00 | 10:00 | 0 | 0')
@@ -232,6 +232,81 @@ def test_missing_buffers_and_exact_unambiguous_aliases(review):
         connection.execute(update(Category).where(Category.id == other.id).values(name='sample'))
     with pytest.raises(OwnerError):
         service.prepare_correction(row.id, row.key, 'sample | 09:00 | 10:00 | 0 | 0')
+
+
+@pytest.mark.parametrize('text', [
+    'категория - Synthetic\nвремя начала 17:30, окончание 21:30',
+    'категория: Synthetic; начало: 17:30; конец: 21:30.',
+    'начало 17:30\nокончание 21:30',
+])
+def test_labeled_correction_applies_once_with_card_date(review, text):
+    service, engine = review
+    row = queue(engine, title='Synthetic')
+    service.apply_correction(row.id, row.key, text)
+    with engine.connect() as connection:
+        event = connection.execute(select(events)).one()
+        assert event.event_start == event.busy_start == datetime(2098, 6, 11, 14, 30)
+        assert event.event_end == event.busy_end == datetime(2098, 6, 11, 18, 30)
+
+
+def test_multiple_correction_dates_ask_only_for_one_date(review):
+    service, engine = review
+    row = queue(engine)
+    with pytest.raises(OwnerError, match='Какую дату'):
+        service.prepare_correction(row.id, row.key, 'Synthetic 11 и 12 июня 17:30–21:30')
+
+
+def test_legacy_pending_margins_do_not_block_approval(review):
+    from app.planner_reconcile import _hash
+
+    service, engine = review
+    row = ready(engine)
+    with engine.begin() as connection:
+        _, catalog = _catalog(connection)
+        category = next(item for item in catalog if item['key'] == 'sample')
+        legacy = {key: value for key, value in category.items() if key != 'evidence'}
+        legacy['aliases'] = sorted(legacy['aliases'])
+        proposal = json.loads(row.proposal)
+        legacy.update(before=proposal['before'], after=proposal['after'])
+        proposal['defaults'] = _hash(legacy)
+        connection.execute(update(pending).where(pending.c.id == row.id).values(proposal=json.dumps(proposal)))
+        connection.execute(update(Category).where(Category.slug == 'sample').values(before=None, after=999))
+    assert service.card(row.id).action == 'approve'
+    service.decide(row.id, row.key, 'approve')
+    with engine.connect() as connection:
+        event = connection.execute(select(events)).one()
+        assert event.busy_start == event.event_start and event.busy_end == event.event_end
+
+@pytest.mark.parametrize('decision', ['pending', 'approve', 'dismiss'])
+def test_policy_upgrade_preserves_review_key_and_decision(review, decision):
+    from app.planner_reconcile import _hash, _json, _pending_key
+
+    service, engine = review
+    value = {'date': '2098-06-11', 'graphics': [], 'spans': [
+        {'text': 'Synthetic 09:00', 'bbox': [10, 20, 100, 30], 'visible': True}]}
+    with engine.begin() as connection:
+        reconcile(connection, {'cells': [value]}, 'synthetic', 'old', review_only=True)
+        row = connection.execute(select(pending)).one()
+        proposal = json.loads(row.proposal)
+        proposal.update(before=10, after=15)
+        _, catalog = _catalog(connection)
+        category = next(item for item in catalog if item['key'] == 'sample')
+        legacy = {key: value for key, value in category.items() if key != 'evidence'}
+        legacy['aliases'] = sorted(legacy['aliases'])
+        legacy.update(before=proposal['before'], after=proposal['after'])
+        proposal['defaults'] = _hash(legacy)
+        key = _pending_key(row.kind, None, proposal, None)
+        connection.execute(update(pending).where(pending.c.id == row.id).values(
+            proposal=_json(proposal), key=key))
+    if decision != 'pending':
+        service.decide(row.id, key, decision)
+    with engine.begin() as connection:
+        connection.execute(update(Category).where(Category.slug == 'sample').values(before=None, after=999))
+        report = reconcile(connection, {'cells': [value]}, 'synthetic', 'policy-8', review_only=True)
+        current = connection.execute(select(pending)).one()
+        assert current.key == key
+        assert current.state == {'pending': 'pending', 'approve': 'approved', 'dismiss': 'dismissed'}[decision]
+        assert report['new_pending'] == 0
 
 
 def test_new_existing_event_prevents_confirmation(review):
@@ -347,20 +422,19 @@ def test_natural_correction_inherits_only_missing_trusted_card_fields(review):
     preview = service.prepare_correction(row.id, row.key, '17:30–21:30')
     assert preview.title == 'Synthetic'
     assert preview.start == datetime(2098, 6, 11, 17, 30, tzinfo=MOSCOW)
-    assert (preview.before, preview.after) == (10, 15)
+    assert (preview.before, preview.after) == (0, 0)
     title_only = service.prepare_correction(row.id, row.key, 'sample')
     assert title_only.start == datetime(2098, 6, 11, 9, tzinfo=MOSCOW)
     assert title_only.end == datetime(2098, 6, 11, 10, tzinfo=MOSCOW)
 
 
-def test_natural_move_keeps_duration_and_buffers_in_the_card(review):
+def test_natural_move_keeps_duration_from_the_card(review):
     service, engine = review
     row = ready(engine)
     text = 'перенеси на 18:00'
     preview = service.prepare_correction(row.id, row.key, text)
     assert preview.start == datetime(2098, 6, 11, 18, tzinfo=MOSCOW)
     assert preview.end == datetime(2098, 6, 11, 19, tzinfo=MOSCOW)
-    assert (preview.before, preview.after) == (10, 15)
     service.apply_correction(row.id, row.key, text, preview.token)
     with engine.connect() as connection:
         assert connection.scalar(select(events.c.event_end)) == datetime(2098, 6, 11, 16)
@@ -391,22 +465,6 @@ def test_natural_invalid_dates_and_partial_clocks_never_publish(review, text):
         service.prepare_correction(row.id, row.key, text)
     with engine.connect() as connection:
         assert connection.execute(select(events)).first() is None
-
-
-def test_natural_correction_accepts_optional_travel_and_preserves_category_and_time(review):
-    service, engine = review
-    row = ready(engine)
-    with engine.begin() as connection:
-        connection.execute(update(Category).where(Category.slug == 'sample').values(before=None, after=None))
-        proposal = json.loads(row.proposal)
-        proposal.update(before=None, after=None)
-        connection.execute(update(pending).where(pending.c.id == row.id).values(proposal=json.dumps(proposal)))
-    no_travel = service.prepare_correction(row.id, row.key, 'sample')
-    assert (no_travel.before, no_travel.after) == (0, 0)
-    preview = service.prepare_correction(row.id, row.key, 'дорога 5/7')
-    assert preview.title == 'Synthetic'
-    assert (preview.before, preview.after) == (5, 7)
-    assert preview.start == datetime(2098, 6, 11, 9, tzinfo=MOSCOW)
 
 
 def test_neutral_correction_cannot_bypass_existing_owner_event(review):

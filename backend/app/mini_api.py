@@ -39,7 +39,6 @@ if TYPE_CHECKING:
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 Key = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,63}$", max_length=64)]
 Ref = Annotated[str, StringConstraints(min_length=2, max_length=100, pattern=r"^(?:[et][1-9][0-9]*|r:[a-z][a-z0-9_-]{0,63}:\d{4}-\d{2}-\d{2})$")]
-Minute = Annotated[StrictInt, Field(ge=0, le=1440)]
 Positive = Annotated[StrictInt, Field(ge=1, le=2**63 - 1)]
 Revision = Annotated[StrictInt, Field(ge=0, le=2**63 - 1)]
 Day = Annotated[Date, Field(ge=Date(2, 1, 1), le=Date(9998, 12, 31))]
@@ -56,25 +55,31 @@ class CategoryInput(Input):
     color: Annotated[str, StringConstraints(pattern=r"^#[0-9a-fA-F]{6}$")] = "#C6CBD3"
     aliases: Annotated[list[Text], Field(max_length=100)] = []
     duration: Annotated[StrictInt, Field(ge=1, le=1440)] | None = None
-    before: Minute | None = 0
-    after: Minute | None = 0
     blocking: StrictBool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_legacy_margins(cls, value):
+        if isinstance(value, dict):
+            return {key: item for key, item in value.items() if key not in {"before", "after"}}
+        return value
 
 
 class TimesInput(Input):
     start: Instant
     end: Instant | None = None
-    busy_start: Instant | None = None
-    busy_end: Instant | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_legacy_busy_times(cls, value):
+        if isinstance(value, dict):
+            return {key: item for key, item in value.items() if key not in {"busy_start", "busy_end"}}
+        return value
 
     @model_validator(mode="after")
     def ordered(self):
         if self.end is not None and self.end <= self.start:
             raise ValueError("Invalid event interval")
-        if self.busy_start is not None and self.busy_start > self.start:
-            raise ValueError("Invalid departure")
-        if self.busy_end is not None and self.busy_end < (self.end or self.start):
-            raise ValueError("Invalid return")
         return self
 
 
@@ -292,9 +297,26 @@ def mini_router(settings: Settings, owner: OwnerService, meetings: MeetingReques
             first = selected.replace(day=1)
             last = (first + timedelta(days=32)).replace(day=1)
         window = Span(local_at(first), local_at(last))
+        snapshot = owner.calendar_snapshot(window)
+        for kind in ("entries", "trips"):
+            snapshot[kind] = [
+                {"ref": entry.ref, "title": entry.title, "timing": entry.timing.event,
+                 "category": entry.category, "blocking": entry.blocking}
+                for entry in snapshot[kind]
+            ]
+        snapshot["categories"] = [
+            {"key": item.key, "name": item.name, "color": item.color,
+             "aliases": item.aliases, "duration": item.duration, "blocking": item.blocking}
+            for item in snapshot["categories"]
+        ]
+        snapshot["exceptions"] = [
+            {"routine": item.routine, "original_day": item.original_day, "manual": item.manual,
+             "replacement": item.replacement.event if item.replacement is not None else None, "title": item.title}
+            for item in snapshot["exceptions"]
+        ]
         return {
             "date": selected, "view": view, "start": local_at(first), "end": local_at(last),
-            **owner.calendar_snapshot(window),
+            **snapshot,
         }
 
     @router.get("/pending")

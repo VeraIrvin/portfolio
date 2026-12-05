@@ -90,6 +90,6 @@ def test_bearer_only_reveals_calendar_to_owner_without_changing_publication(sand
     authorized = sandbox.get(OWNER_API + "/calendar", params=extra, headers={"Authorization": f"Bearer {token}"})
     assert authorized.status_code == 200 and authorized.headers["cache-control"] == "no-store"
     entry, = authorized.json()["entries"]
-    assert entry["title"] == PRIVATE_TITLE and entry["timing"]["event"]["start"].startswith("2031-02-04")
+    assert entry["title"] == PRIVATE_TITLE and entry["timing"]["start"].startswith("2031-02-04")
     public = sandbox.get("/schedule/api/public/calendar")
     assert public.status_code == 503 and PRIVATE_TITLE not in public.text

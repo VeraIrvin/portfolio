@@ -161,7 +161,7 @@ def test_unpublished_and_outbox_failure_do_not_leave_partial_requests(make_servi
     assert count(service, notices) == 0
 
 
-def test_recurring_busy_override_buffers_and_half_open_boundaries(make_service):
+def test_recurring_actual_intervals_and_half_open_boundaries(make_service):
     service = make_service(config={
         "categories": [{"key": "routine", "name": "Синтетическое занятие", "color": "#ABCDEF",
                         "before": 15, "after": 10}],
@@ -170,10 +170,10 @@ def test_recurring_busy_override_buffers_and_half_open_boundaries(make_service):
         "exceptions": [{"routine": "weekly", "original_day": "2027-01-22"}],
     })
     with pytest.raises(MeetingError) as error:
-        submit(service, start_time=time(13, 50), end_time=time(14))
+        submit(service, start_time=time(13, 50), end_time=time(14, 10))
     assert error.value.code == "conflict"
-    assert submit(service, start_time=time(13), end_time=time(13, 45))
-    assert submit(service, start_time=time(15, 10), end_time=time(16))
+    assert submit(service, start_time=time(13), end_time=time(14))
+    assert submit(service, start_time=time(15), end_time=time(16))
     assert submit(service, date=date(2027, 1, 22))  # Cancelled recurring occurrence is free.
 
 
@@ -280,7 +280,7 @@ def test_counter_checks_busy_now_and_minimum_then_accept_checks_again(make_servi
     assert service.decide(1, "decline", expected=2).status == "declined"
 
 
-def test_existing_category_is_preserved_and_buffers_are_rechecked(make_service):
+def test_existing_category_is_preserved_and_imported_margins_are_ignored(make_service):
     service = make_service(config={
         "categories": [{"key": "meeting", "name": "Свой тип", "color": "#123456",
                         "before": 15, "after": 20}],
@@ -290,14 +290,12 @@ def test_existing_category_is_preserved_and_buffers_are_rechecked(make_service):
         }}],
     })
     submit(service)
-    with pytest.raises(MeetingError) as error:
-        service.decide(1, "accept", expected=1)
-    assert error.value.code == "conflict"  # New meeting's 13:45 buffer collides.
+    assert service.decide(1, "accept", expected=1).status == "accepted"
     with service.engine.connect() as connection:
         category = connection.execute(select(Category).where(Category.slug == "meeting")).one()
     assert category.name == "Свой тип" and category.public_color == "#123456"
-    assert category.before == 15 and category.after == 20
-    assert service.get(1).status == "pending"
+    assert category.before == 0 and category.after == 0
+    assert service.get(1).status == "accepted"
 
 
 def test_nonblocking_meeting_category_cannot_create_unreserved_acceptance(make_service):

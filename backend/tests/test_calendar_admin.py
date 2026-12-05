@@ -16,7 +16,7 @@ def test_invalid_provisioning_rolls_back_and_does_not_overwrite(tmp_path: Path) 
     database = tmp_path / "test.sqlite3"
     upgrade_database(database)
     engine = create_db_engine(database)
-    catalog = [{"key": "sample", "name": "Synthetic", "color": "#ABCDEF"}]
+    catalog = [{"key": "sample", "name": "Synthetic", "color": "#ABCDEF", "before": 15, "after": None}]
     try:
         bad = InitialCalendar.model_validate({
             "categories": catalog,
@@ -29,6 +29,8 @@ def test_invalid_provisioning_rolls_back_and_does_not_overwrite(tmp_path: Path) 
             assert read_settings(connection) is None
             initialize(connection, InitialCalendar.model_validate({"categories": catalog}))
             assert not read_settings(connection).published
+            category = connection.execute(select(Category)).one()
+            assert category.before == category.after == 0
         with engine.connect() as connection, pytest.raises(ValueError, match="already initialized"):
             initialize(connection, InitialCalendar.model_validate({"categories": catalog}))
     finally:

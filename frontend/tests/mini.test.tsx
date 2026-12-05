@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { MiniApp } from '../src/miniApp';
 import { ActionEditor } from '../src/miniEditor';
 
-const entry = { ref: 'e7', title: 'Synthetic appointment', category: 'sample', blocking: true, timing: { event: { start: '2026-12-03T10:00:00+03:00', end: '2026-12-03T11:00:00+03:00' }, busy: { start: '2026-12-03T09:30:00+03:00', end: '2026-12-03T11:30:00+03:00' } } };
+const entry = { ref: 'e7', title: 'Synthetic appointment', category: 'sample', blocking: true, timing: { start: '2026-12-03T10:00:00+03:00', end: '2026-12-03T11:00:00+03:00' } };
 let calls: { path: string; options: RequestInit }[];
 let ready: () => void;
 const dialogMethods = Object.getOwnPropertyDescriptors(HTMLDialogElement.prototype);
@@ -15,7 +15,7 @@ function install(options: { authStatus?: number; expires?: number; privateStatus
     if (options.privateStatus) return response({ detail: 'must not be displayed' }, options.privateStatus);
     if (url.includes('/calendar?')) return response({ entries: [entry], categories: [], routines: [], vacations: [], trips: [], exceptions: [] });
     if (url.includes('/pending?')) return response({ items: options.pending || [] });
-    if (url.includes('/requests?')) return response({ items: [{ id: 8, name: 'Synthetic guest', telegram_username: '@sample_guest', comment: 'Synthetic note', start: entry.timing.event.start, end: entry.timing.event.end, version: 3, status: options.requestStatus || 'pending', conflict: false }] });
+    if (url.includes('/requests?')) return response({ items: [{ id: 8, name: 'Synthetic guest', telegram_username: '@sample_guest', comment: 'Synthetic note', start: entry.timing.start, end: entry.timing.end, version: 3, status: options.requestStatus || 'pending', conflict: false }] });
     if (url.endsWith('/sync-status')) return response({ status: 'Synthetic sync idle' });
     if (url.endsWith('/dropbox-link')) return response({ status: 'disconnected' });
     if (url.endsWith('/actions/preview')) return response({ revision: 12, text: 'Cancel synthetic appointment?', requires_confirmation: true });
@@ -58,13 +58,13 @@ test('failed authentication displays no backend detail and never loads owner end
   expect(screen.queryByText('Synthetic appointment')).toBeNull();
 });
 
-test('authenticated calendar uses actual and buffered time, memory Bearer and explicit preview confirmation', async () => {
+test('authenticated calendar uses event time, memory Bearer and explicit preview confirmation', async () => {
   install(); render(<MiniApp />);
   await screen.findByText('Synthetic sync idle');
   fireEvent.change(screen.getByLabelText('Date', { exact: true }), { target: { value: '2026-12-03' } });
   await screen.findByRole('button', { name: 'Synthetic appointment' });
-  expect(screen.getByText('Actual: 2026-12-03 10:00–11:00')).not.toBeNull();
-  expect(screen.getByText('Busy: 2026-12-03 09:30–11:30')).not.toBeNull();
+  expect(screen.getByText('2026-12-03 10:00–11:00')).not.toBeNull();
+  expect(screen.queryByText(/^Busy:/)).toBeNull();
   expect(ready).toHaveBeenCalledOnce();
   const auth = calls.find(call => call.path.endsWith('/auth/telegram'))!;
   expect(JSON.parse(String(auth.options.body))).toEqual({ init_data: 'synthetic-signed-data' });
@@ -154,9 +154,27 @@ test('transfer routine preserves empty weekdays rather than creating a Monday ru
   expect(preview).toHaveBeenCalledWith(expect.objectContaining({ name: 'routine', rule: expect.objectContaining({ weekdays: [], mode: 'transfer' }) }));
 });
 
-test('editing a category preserves unknown travel buffers as null', () => {
+test('editing a category drops legacy travel margins from its submission', () => {
   const preview = vi.fn();
-  render(<ActionEditor seed={{ name: 'category', key: 'sample', label: 'Synthetic category', color: '#C6CBD3', before: null, after: null }} onPreview={preview} disabled={false} />);
+  render(<ActionEditor seed={{ name: 'category', key: 'sample', label: 'Synthetic category', color: '#C6CBD3', before: 30, after: 45 }} onPreview={preview} disabled={false} />);
+  expect(screen.queryByLabelText(/Travel/)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Preview change' }));
-  expect(preview).toHaveBeenCalledWith(expect.objectContaining({ name: 'category', draft: expect.objectContaining({ before: null, after: null }) }));
+  expect(preview).toHaveBeenCalledWith({ name: 'category', draft: { key: 'sample', name: 'Synthetic category', color: '#c6cbd3', aliases: [], duration: null, blocking: true }, apply_existing: false });
+});
+
+test('editing an event submits only its actual interval despite legacy seed margins', () => {
+  const preview = vi.fn();
+  render(<ActionEditor seed={{ name: 'move', ref: 'e7', title: 'Synthetic appointment', start: '2026-12-03T10:00', end: '2026-12-03T11:00', busy_start: '2026-12-03T09:00', busy_end: '2026-12-03T12:00' }} onPreview={preview} disabled={false} />);
+  expect(screen.queryByLabelText(/Busy/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Preview change' }));
+  expect(preview).toHaveBeenCalledWith({ name: 'move', ref: 'e7', title: 'Synthetic appointment', category: null, times: { start: '2026-12-03T10:00:00+03:00', end: '2026-12-03T11:00:00+03:00' } });
+});
+
+test('trip editing retains departure and return as the actual away interval', () => {
+  const preview = vi.fn();
+  render(<ActionEditor seed={{ name: 'trip', ref: 't7', start: '2026-12-03T10:00', end: '2026-12-04T11:00' }} onPreview={preview} disabled={false} />);
+  expect(screen.getByLabelText('Departure')).toHaveProperty('value', '2026-12-03T10:00');
+  expect(screen.getByLabelText('Return')).toHaveProperty('value', '2026-12-04T11:00');
+  fireEvent.click(screen.getByRole('button', { name: 'Preview change' }));
+  expect(preview).toHaveBeenCalledWith({ name: 'trip', ref: 't7', category: null, away: { start: '2026-12-03T10:00:00+03:00', end: '2026-12-04T11:00:00+03:00' } });
 });

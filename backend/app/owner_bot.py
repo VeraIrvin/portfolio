@@ -27,9 +27,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.calendar_domain import MOSCOW, Span, local_at
 from app.meeting_requests import MeetingError
-from app.owner_text import HELP, Parsed, pages, parse
-from app.owner_types import AddEvent, OwnerError
-from app.planner_review import MissingReviewTime
+from app.owner_text import HELP, Parsed, event_text, pages, parse
+from app.owner_types import AddEvent, AddEvents, OwnerError
+from app.planner_review import MissingReviewTime, labeled_review_text
 
 if TYPE_CHECKING:
     from app.meeting_requests import MeetingRequest, MeetingRequests
@@ -50,9 +50,17 @@ class _ReviewEdit:
     expires: float
     item: int
     key: str
-    message: Message
+    message: Message | None
     missing: MissingReviewTime | None = None
     question: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CounterDraft:
+    expires: float
+    item: int
+    version: int
+    day: date
 
 
 class _PrivateOwner(BaseMiddleware):
@@ -133,6 +141,8 @@ def build_dispatcher(
     dispatcher.update.outer_middleware(_PrivateOwner(owner_id))
     pending: dict[str, _Pending] = {}
     editing: _ReviewEdit | None = None
+    offered: _ReviewEdit | None = None
+    counter: _CounterDraft | None = None
 
     def button(label: str, kind: str, value: Any) -> InlineKeyboardButton:
         now = monotonic()
@@ -185,19 +195,23 @@ def build_dispatcher(
         await send(message, "Нет ожидающих предложений.")
 
     async def review_card(message: Message, card: ReviewCard):
+        nonlocal offered, counter
+        counter = None
         if activate_review is not None and (card.action is not None or card.can_edit):
             await asyncio.to_thread(activate_review, card.id)
         caption, keyboard = review_notification(card)
         image = (await asyncio.to_thread(review_preview, card.id, card.key)
                  if card.can_preview and review_preview is not None else None)
         if image is not None:
-            await message.answer_photo(BufferedInputFile(image, filename="fragment.png"), caption=caption,
-                                       parse_mode=None, reply_markup=keyboard, protect_content=True)
+            shown = await message.answer_photo(BufferedInputFile(image, filename="fragment.png"), caption=caption,
+                                               parse_mode=None, reply_markup=keyboard, protect_content=True)
         else:
-            await message.answer(caption, parse_mode=None, reply_markup=keyboard, protect_content=True)
+            shown = await message.answer(caption, parse_mode=None, reply_markup=keyboard, protect_content=True)
+        offered = (_ReviewEdit(monotonic() + 300, card.id, card.key, shown if isinstance(shown, Message) else None)
+                   if card.can_edit or card.action else None)
 
-    async def close_buttons(message: Message):
-        if (message.reply_markup is not None and message.from_user is not None
+    async def close_buttons(message: Message | None):
+        if (message is not None and message.reply_markup is not None and message.from_user is not None
                 and message.from_user.id == message.bot.id):
             try:
                 await message.edit_reply_markup(reply_markup=None)
@@ -206,7 +220,8 @@ def build_dispatcher(
                 pass
 
     async def receipt(message: Message, value):
-        await send(message, value.text, [button("Отменить изменение", "undo", value.change_id)])
+        controls = [button("Отменить изменение", "undo", value.change_id)] if value.change_id else None
+        await send(message, value.text, controls, protect=True)
 
     def mini_buttons() -> list[InlineKeyboardButton] | None:
         return [InlineKeyboardButton(text="Открыть Mini App", web_app=WebAppInfo(url=mini_url))] if mini_url else None
@@ -239,6 +254,13 @@ def build_dispatcher(
             + ("Внимание: интервал конфликтует с текущим расписанием. Выберите другое время.\n" if item.conflict else "")
             + f"Связаться с человеком: {contact}\nБот не отправляет сообщения гостю."
         )
+
+    async def counter_result(message: Message, item: int, version: int, span: Span):
+        updated = await asyncio.to_thread(meeting_requests.decide, item, "counter", expected=version, counter=span)
+        await send(message, request_details(updated) +
+                   f"\n\nТекст для копирования:\nПредлагаю встретиться {stamp(updated.start)} — {stamp(updated.end)} "
+                   "(Москва).\nВремя не забронировано. Бот ничего не отправил гостю.", protect=True)
+
 
     async def requests(message: Message, values: tuple[str, ...]):
         if meeting_requests is None:
@@ -275,7 +297,7 @@ def build_dispatcher(
         controls = [
             button("Принять", "request-confirm", (item.id, "accept", item.version)),
             button("Отклонить", "request-confirm", (item.id, "decline", item.version)),
-            button("Предложить другое время", "request-counter", item.id),
+            button("Предложить другое время", "request-counter", (item.id, item.version, item.start.astimezone(MOSCOW).date())),
         ] if item.status in {"pending", "counterproposed"} else None
         await send(message, request_details(item), controls)
 
@@ -328,8 +350,9 @@ def build_dispatcher(
                 if years:
                     lines.append("Внимание: производственный календарь не подтверждён для лет: " + ", ".join(map(str, years)))
             for entry in entries:
-                event, busy = entry.timing.event, entry.timing.busy
-                lines.append(f"{entry.ref} · {entry.title}\n{stamp(event.start)} — {stamp(event.end)}\nС дорогой: {stamp(busy.start)} — {stamp(busy.end)}")
+                event = entry.timing.event
+                day = event.start.astimezone(MOSCOW).date()
+                lines.append(f"{entry.ref} · {entry.title}\n{_WEEKDAY[day.weekday()].capitalize()}, {stamp(event.start)} — {stamp(event.end)}")
             if not entries:
                 lines.append("В этом диапазоне событий нет.")
             await send(message, "\n\n".join(lines))
@@ -338,7 +361,6 @@ def build_dispatcher(
             if len(values) == 2:
                 minutes = int(values[1])
             elif len(values) in {3, 4}:
-                from datetime import date
                 chosen = Span(local_at(date.fromisoformat(values[1])), local_at(date.fromisoformat(values[2]) + timedelta(days=1)))
                 if len(values) == 4:
                     evening = values[3] == "evening"
@@ -365,10 +387,12 @@ def build_dispatcher(
             await send(message, "Свободно, Москва" + (" (вечер — с 18:00)" if evening else "") + ":\n" + ("\n".join(f"{stamp(s.start)} — {stamp(s.end)}" for s in spans) or "Подходящих интервалов нет."))
         elif kind == "trips":
             entries = await asyncio.to_thread(service.trips)
-            await send(message, "Поездки, Москва:\n" + ("\n\n".join(f"{e.ref} · {e.title}\n{stamp(e.timing.event.start)} — {stamp(e.timing.event.end)}\nС буфером: {stamp(e.timing.busy.start)} — {stamp(e.timing.busy.end)}" for e in entries) or "Нет поездок."))
+            await send(message, "Поездки, Москва:\n" + ("\n\n".join(f"{e.ref} · {e.title}\n{stamp(e.timing.event.start)} — {stamp(e.timing.event.end)}" for e in entries) or "Нет поездок."))
         elif kind == "rules":
             categories = await asyncio.to_thread(service.catalog)
-            await send(message, "Категории:\n" + ("\n".join(f"{c.key} · {c.name}: длительность {c.duration}, до {c.before}, после {c.after} мин; блокирует: {'да' if c.blocking else 'нет'}" for c in categories) or "Нет категорий.") + "\n/rules set — формат в /help.")
+            lines = [f"{c.key} · {c.name}" + (f": {c.duration} мин" if c.duration else "") +
+                     (" · не блокирует время" if not c.blocking else "") for c in categories]
+            await send(message, "Категории:\n" + ("\n".join(lines) or "Нет категорий.") + "\n/rules set — формат в /help.")
         elif kind == "routine":
             rules = await asyncio.to_thread(service.rules)
             await send(message, "Повторения:\n" + ("\n".join(f"{r.key} · {r.category} · дни {','.join(str(d) for d in sorted(r.weekdays))} · {r.start:%H:%M}—{r.end:%H:%M} · {r.mode}; отпуск: {'пропуск' if r.skip_vacation else 'сохранить'}; поездки: {r.trip_policy}; {r.valid_from or 'без начала'} — {r.valid_through or 'без конца'}" for r in rules) or "Нет повторений.") + "\n/routine set — формат в /help. /routine cancel KEY YYYY-MM-DD — отменить серию с даты.")
@@ -377,34 +401,36 @@ def build_dispatcher(
                 raise OwnerError("Формат: /undo [ID изменения].")
             await receipt(message, await asyncio.to_thread(service.undo, int(values[1]) if len(values) == 2 else None))
 
-    async def action(message: Message, value, *, confirm: bool = False):
+    async def action(message: Message, value):
         preview = await asyncio.to_thread(service.preview, value)
-        if preview.requires_confirmation or confirm:
-            title = f"{value.title}\n" if isinstance(value, AddEvent) else ""
-            await send(message, title + preview.text + "\nПодтвердите в течение 5 минут. Если расписание изменится, нужен новый просмотр.",
+        addition = isinstance(value, (AddEvent, AddEvents))
+        if preview.requires_confirmation and not addition:
+            await send(message, preview.text + "\nПодтвердите изменение.",
                        [button("Подтвердить", "apply", (value, preview.revision)), button("Не применять", "dismiss", None)],
-                       protect=confirm)
+                       protect=True)
         else:
-            result = await asyncio.to_thread(service.apply, value, expected=preview.revision)
+            result = await asyncio.to_thread(service.apply, value, expected=preview.revision, confirmed=addition)
             await receipt(message, result)
 
-    async def parsed(message: Message, value: Parsed, *, confirm: bool = False):
+    async def parsed(message: Message, value: Parsed):
         if value.query is not None:
             await query(message, value.query)
         elif value.question is not None:
-            await send(message, value.question,
-                       [button(label, "text", (text, confirm)) for label, text in value.choices])
-        elif value.new_rule is not None:
-            await send(message, "Для нового события: сохранить длительность и дорогу как правило категории? Уже существующие события не изменятся.", [button("Запомнить правило", "rule", (value.action, value.new_rule)), button("Только в этот раз", "action", value.action)])
+            await send(message, value.question, [button(label, "text", text) for label, text in value.choices])
         elif value.action is not None:
-            await action(message, value.action, confirm=confirm)
+            await action(message, value.action)
 
-    async def text(message: Message, value: str, *, confirm: bool = False):
-        nonlocal editing
+    async def text(message: Message, value: str):
+        nonlocal editing, offered, counter
         value = value.strip()
         if value.startswith("/"):
-            editing = None
-        elif editing is not None:
+            editing = offered = counter = None
+        elif editing is None and offered is not None and offered.expires > monotonic():
+            reply = message.reply_to_message
+            if labeled_review_text(value) is not None or (reply is not None and offered.message is not None
+                                                          and reply.message_id == offered.message.message_id):
+                editing = offered
+        if editing is not None:
             draft = editing
             if draft.expires <= monotonic() or planner_reviews is None:
                 editing = None
@@ -435,9 +461,29 @@ def build_dispatcher(
                 if question != draft.question:
                     await send(message, question, protect=True)
                 return
-            editing = None
+            editing = offered = None
             await close_buttons(draft.message)
             await send(message, result, protect=True)
+            return
+        if counter is not None and meeting_requests is not None:
+            draft = counter
+            if draft.expires <= monotonic():
+                counter = None
+                await send(message, "Предложение устарело. Откройте заявку снова.")
+                return
+            fields = event_text(value, reference=clock().astimezone(MOSCOW).date())
+            if fields.start is None or fields.end is None:
+                await send(message, "Во сколько начать и закончить встречу?")
+                return
+            if len(fields.days) > 1:
+                await send(message, "Для заявки нужен один день.")
+                return
+            day = fields.day or (draft.day if fields.weekday is None else (
+                draft.day + timedelta(days=(fields.weekday - draft.day.weekday()) % 7)))
+            start = local_at(day, fields.start)
+            end = local_at(day + timedelta(days=fields.end < fields.start), fields.end)
+            await counter_result(message, draft.item, draft.version, Span(start, end))
+            counter = None
             return
         command = value.split(maxsplit=1)[0].split("@")[0] if value else ""
         if command == "/menu":
@@ -456,8 +502,7 @@ def build_dispatcher(
             for _ in range(2):
                 last = (last.replace(day=28) + timedelta(days=4)).replace(day=1)
             entries = await asyncio.to_thread(service.snapshot, Span(current.start, last))
-        await parsed(message, parse(value, now=clock(), categories=tuple(categories), entries=tuple(entries)),
-                     confirm=confirm or not value.startswith("/"))
+        await parsed(message, parse(value, now=clock(), categories=tuple(categories), entries=tuple(entries)))
 
     @dispatcher.message()
     async def handle_message(message: Message):
@@ -479,7 +524,7 @@ def build_dispatcher(
 
     @dispatcher.callback_query()
     async def handle_callback(callback: CallbackQuery):
-        nonlocal editing
+        nonlocal editing, offered, counter
         # Authentication is already done at the Update middleware, never by payload.
         await callback.answer()
         message = callback.message
@@ -487,7 +532,7 @@ def build_dispatcher(
             return
         payload = callback.data or ""
         if payload.startswith("menu:"):
-            editing = None
+            editing = offered = counter = None
             command = payload[5:]
             if command == "add":
                 await send(message, "Напишите событие обычным текстом: например, «встреча в субботу 17:30–21:30».")
@@ -512,6 +557,8 @@ def build_dispatcher(
                     result = await asyncio.to_thread(planner_reviews.decide, card.id, card.key, "dismiss")
                     if editing is not None and editing.item == card.id:
                         editing = None
+                    if offered is not None and offered.item == card.id:
+                        offered = None
                     await close_buttons(message)
                     await send(message, result, protect=True)
                 elif match[1] != "clarify":
@@ -519,6 +566,7 @@ def build_dispatcher(
                     await review_card(message, card)
                 elif card.can_edit or card.action:
                     editing = _ReviewEdit(monotonic() + 300, card.id, card.key, message)
+                    counter = None
                     hint = (" Если всё верно, напишите «подтверждаю»." if card.action == "approve" else
                             " Для отмены события напишите «удали событие»." if card.action == "delete" else "")
                     await send(message, "Напишите уточнение своими словами." + hint, protect=True)
@@ -563,30 +611,24 @@ def build_dispatcher(
                     button("Подтвердить", "request-decide", (item_id, decision, version, None)),
                     button("Не применять", "dismiss", None),
                 ])
-            elif value.kind == "request-counter":
-                await send(message, f"Укажите обе полные даты и время (Москва):\n/requests {value.value} counter YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM\nДля окончания после полуночи явно укажите следующий день во второй дате.\nНичего не забронировано и не отправлено гостю.")
+            elif value.kind == "request-counter" and meeting_requests is not None:
+                editing = offered = None
+                counter = _CounterDraft(monotonic() + 300, *value.value)
+                await send(message, "Напишите другое время, например: «в пятницу с 16:00 до 17:00».")
             elif value.kind == "request-decide" and meeting_requests is not None:
                 item_id, decision, version, span = value.value
-                item = await asyncio.to_thread(meeting_requests.decide, item_id, decision, expected=version, counter=span)
-                details = request_details(item)
                 if decision == "counter":
-                    details += f"\n\nТекст для копирования в личный чат:\nПредлагаю встретиться {stamp(item.start)} — {stamp(item.end)} (Москва). Встреча пока не подтверждена.\n\nВремя не забронировано. Отправьте текст самостоятельно."
-                await send(message, details)
+                    await counter_result(message, item_id, version, span)
+                else:
+                    item = await asyncio.to_thread(meeting_requests.decide, item_id, decision, expected=version)
+                    await send(message, request_details(item), protect=True)
             elif value.kind == "apply":
                 mutation, revision = value.value
                 await receipt(message, await asyncio.to_thread(service.apply, mutation, expected=revision, confirmed=True))
             elif value.kind == "undo":
                 await receipt(message, await asyncio.to_thread(service.undo, value.value))
             elif value.kind == "text":
-                value_text, confirm = value.value
-                await text(message, value_text, confirm=confirm)
-            elif value.kind == "action":
-                await action(message, value.value)
-            elif value.kind == "rule":
-                mutation, draft = value.value
-                if isinstance(mutation, AddEvent):
-                    times = replace(mutation.times, busy_start=None, busy_end=None)
-                    await action(message, replace(mutation, times=times, remember=draft))
+                await text(message, value.value)
             elif value.kind == "dismiss":
                 await send(message, "Изменение не применено.")
         except MeetingError as exc:

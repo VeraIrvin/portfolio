@@ -18,6 +18,7 @@ from app.owner_types import OwnerError
 from app.planner_reconcile import (
     _catalog,
     _defaults,
+    _defaults_match,
     _hash,
     _owner_override,
     _owner_touched,
@@ -61,11 +62,9 @@ class ReviewCorrection:
 class MissingReviewTime(OwnerError):
     """A retained partial correction that needs exactly one clock value."""
 
-    def __init__(self, title: str, day: date, start: time | None, end: time | None,
-                 before: int | None, after: int | None):
+    def __init__(self, title: str, day: date, start: time | None, end: time | None):
         super().__init__('Во сколько начинается событие?' if start is None else 'Во сколько заканчивается событие?')
         self.title, self.day, self.start, self.end = title, day, start, end
-        self.before, self.after = before, after
 
     def complete(self, reply: str) -> str | None:
         match = re.fullmatch(r'(?:в\s+)?([01]?[0-9]|2[0-3]):([0-5][0-9])[.!]?', reply.strip(), re.I)
@@ -73,14 +72,27 @@ class MissingReviewTime(OwnerError):
             return None
         clock = time(int(match[1]), int(match[2]))
         value = f'{self.title} {self.day} {self.start or clock:%H:%M}–{self.end or clock:%H:%M}'
-        if self.before is not None and self.after is not None:
-            value += f' дорога {self.before}/{self.after}'
         return value
 
 
 _END_ONLY = re.compile(
     r'(?:(?P<title>.+?)\s+)?(?:закончится|заканчивается|окончание|конец|до)'
     r'\s*(?:в\s+|[:–—]\s*)?(?P<hour>[01]?[0-9]|2[0-3]):(?P<minute>[0-5][0-9])[.!]?', re.I)
+
+
+_LABELED_REVIEW = re.compile(
+    r'\s*(?:(?:категория|название)\s*[-:–—]?\s*(?P<title>.+?)\s*[,;\n]\s*)?'
+    r'(?:время\s+начала|начало)\s*[-:–—]?\s*(?:в\s+)?(?P<start>(?:[01]?\d|2[0-3]):[0-5]\d)'
+    r'\s*[,;\n]\s*(?:время\s+окончания|окончание|конец)\s*[-:–—]?\s*(?:в\s+)?'
+    r'(?P<end>(?:[01]?\d|2[0-3]):[0-5]\d)\s*[.!]?\s*', re.I)
+
+
+def labeled_review_text(text: str) -> str | None:
+    """Normalize a complete labeled correction without changing its card date."""
+    match = _LABELED_REVIEW.fullmatch(text)
+    if match is None:
+        return None
+    return f"{match['title'] or ''} {match['start']}–{match['end']}".strip()
 
 
 _EDITABLE = frozenset({
@@ -95,7 +107,7 @@ _REASONS = {
     'missing_time': 'Укажите точное время события.',
     'missing_or_ambiguous_time': 'Укажите точное время события.',
     'missing_duration': 'Укажите время начала и окончания.',
-    'missing_travel_buffer': 'Укажите время дороги до и после события.',
+    'missing_travel_buffer': 'Проверьте категорию и время события.',
     'unknown_or_ambiguous_category': 'Уточните категорию и время события.',
     'ocr_partial': 'Распознана только часть события. Уточните категорию и время.',
     'ocr_complete': 'Проверьте распознанную категорию и время.',
@@ -179,7 +191,7 @@ def _card(connection, row, categories, catalog):
     day = _day(proposal)
     category = _category(proposal, categories)
     start, end = _moment(proposal.get('start')), _moment(proposal.get('end'))
-    before, after = proposal.get('before'), proposal.get('after')
+    before = after = 0
     valid_time = (start is not None and end is not None and start < end
                   and start.date() == end.date() and start.date().isoformat() == day)
     action = None
@@ -193,10 +205,9 @@ def _card(connection, row, categories, catalog):
         editable = False
     if (row.kind in ('add', 'ocr_add', 'import_add') and category is not None
             and proposal.get('category_id') == category.id and proposal.get('title') == category.name
-            and valid_time and _number(before) and _number(after)
-            and before == (category.before or 0) and after == (category.after or 0)):
+            and valid_time):
         defaults = next(item for item in catalog if item['key'] == category.slug)
-        if ((row.kind == 'add' or proposal.get('defaults') == _defaults(defaults))
+        if ((row.kind == 'add' or _defaults_match(proposal, defaults))
                 and _guard(connection, row, proposal, category, strict=True)):
             action = 'approve'
     if row.kind == 'delete' and row.object_id is not None:
@@ -210,6 +221,8 @@ def _card(connection, row, categories, catalog):
     if action:
         section = 'ready'
     label = _REASONS.get(reason, 'Требуется ручная проверка. Расписание сохранено.')
+    if start is not None and end is None and reason == 'unknown_or_ambiguous_category':
+        label = 'Не определено время окончания.'
     if row.kind == 'delete':
         label = 'Подтвердите удаление исчезнувшей отметки.'
     elif row.kind == 'conflict':
@@ -290,8 +303,8 @@ class PlannerReviews:
         card = _card(connection, row, categories, catalog)
         if not card.can_edit:
             raise OwnerError('Это предложение нельзя исправить как новое событие.')
-        original = json.loads(row.proposal)
         day = date.fromisoformat(card.date)
+        text = labeled_review_text(text) or text
         parts = [part.strip() for part in text.split('|')] if isinstance(text, str) else []
         legacy = len(parts) > 1
         if legacy:
@@ -301,16 +314,10 @@ class PlannerReviews:
                 raise OwnerError('Укажите время в формате ЧЧ:ММ.')
             title = parts[0]
             start_clock, end_clock = map(time.fromisoformat, parts[1:3])
-            before = after = None
-            if len(parts) == 5:
-                if any(re.fullmatch(r'[0-9]{1,4}', value) is None for value in parts[3:]):
-                    raise OwnerError('Буферы задайте неотрицательными минутами.')
-                before, after = map(int, parts[3:])
         elif ends := _END_ONLY.fullmatch(text.strip()):
             title = card.title or ends['title'] or 'Событие'
             start_clock = card.start.timetz().replace(tzinfo=None) if card.start else None
             end_clock = time(int(ends['hour']), int(ends['minute']))
-            before = after = None
         elif move := re.fullmatch(r'перенеси(?:те)? (?:на|в) ([01]?[0-9]|2[0-3]):([0-5][0-9])', text.strip(), re.I):
             title = card.title or ''
             start_clock = time(int(move[1]), int(move[2]))
@@ -320,7 +327,6 @@ class PlannerReviews:
                 if finish.date() != day:
                     raise OwnerError('Окончание выходит за пределы дня. Укажите время начала и окончания.')
                 end_clock = finish.time()
-            before = after = None
         else:
             try:
                 fields = event_text(text, reference=day)
@@ -328,6 +334,8 @@ class PlannerReviews:
                 if isinstance(exc, OwnerError):
                     raise
                 raise OwnerError('Укажите точную дату и время ЧЧ:ММ–ЧЧ:ММ.') from None
+            if fields.days and len(fields.days) > 1:
+                raise OwnerError('Какую дату выбрать для этого события?')
             if fields.day is not None:
                 day = fields.day
             elif fields.weekday is not None:
@@ -336,8 +344,7 @@ class PlannerReviews:
             title = fields.title or card.title or ''
             start_clock = fields.start or (card.start.timetz().replace(tzinfo=None) if card.start else None)
             end_clock = fields.end or (card.end.timetz().replace(tzinfo=None) if card.end else None)
-            before, after = fields.before, fields.after
-            if (not any((fields.day, fields.weekday is not None, fields.start, fields.before is not None)) and fields.title
+            if (not any((fields.day, fields.weekday is not None, fields.start)) and fields.title
                     and not any(fields.title.casefold() == name.casefold()
                                 for item in catalog for name in (item['key'], item['name'], *item['aliases']))):
                 raise OwnerError('Напишите, что поменять. Например: «закончится в 21:30».')
@@ -353,24 +360,13 @@ class PlannerReviews:
         if start_clock is None and end_clock is None:
             raise OwnerError('Укажите время события.')
         if start_clock is None or end_clock is None:
-            raise MissingReviewTime(title, day, start_clock, end_clock, before, after)
+            raise MissingReviewTime(title, day, start_clock, end_clock)
         start, end = [datetime.combine(day, value, MOSCOW) for value in (start_clock, end_clock)]
         if end <= start:
             raise OwnerError('Окончание должно быть позже начала в тот же день.')
         defaults = matches[0] if matches else None
         category = categories[defaults['key']] if defaults else None
-        same_category = category is not None and _category(original, categories) == category
-        if before is None:
-            before = card.before if same_category and card.before is not None else category.before if category else 0
-        if after is None:
-            after = card.after if same_category and card.after is not None else category.after if category else 0
-        if not legacy:
-            before = 0 if before is None else before
-            after = 0 if after is None else after
-        if not _number(before) or not _number(after):
-            raise OwnerError('Сколько минут дороги до и после? Допишите «дорога 5/10».')
-        if max(before, after) > 1440:
-            raise OwnerError('Укажите дорогу не длиннее суток с каждой стороны.')
+        before = after = 0
         title = category.name if category else title
         proposal = dict(category_id=category.id if category else None,
                         category_key=category.slug if category else None, title=title,

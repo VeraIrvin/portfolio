@@ -73,12 +73,27 @@ def _json(value):
 def _hash(value):
     return hashlib.sha256(_json(value).encode()).hexdigest()
 
-
 def _defaults(category):
     """Hash shared DB policy, not the import worker's private sticker config."""
-    basis = {key: value for key, value in category.items() if key != "evidence"}
+    basis = {key: value for key, value in category.items() if key not in ("evidence", "before", "after")}
     basis["aliases"] = sorted(basis.get("aliases", ()))
     return _hash(basis)
+
+
+def _defaults_match(proposal, category):
+    if proposal.get("defaults") == _defaults(category):
+        return True
+    legacy = {key: value for key, value in category.items() if key != "evidence"}
+    legacy.update(before=proposal.get("before", 0), after=proposal.get("after", 0))
+    legacy["aliases"] = sorted(legacy.get("aliases", ()))
+    return proposal.get("defaults") == _hash(legacy)
+
+
+def _identity(proposal):
+    return {key: value for key, value in proposal.items()
+            if key not in ("before", "after", "defaults") and key not in _REVIEW_PROVENANCE}
+
+
 
 
 def _catalog(connection):
@@ -153,6 +168,14 @@ def _queue(connection, source, kind, proposal, object_id=None, generation=None):
     row = connection.execute(select(pending).where(
         pending.c.source == source, pending.c.key == key,
     ).order_by(pending.c.id.desc())).first()
+    if row is None:
+        row = next((item for item in connection.execute(select(pending).where(
+            pending.c.source == source, pending.c.kind == kind,
+            pending.c.object_id.is_(None) if object_id is None else pending.c.object_id == object_id,
+        ).order_by(pending.c.id.desc()))
+            if _identity(json.loads(item.proposal)) == _identity(proposal)
+            and (generation is None or item.key == _pending_key(
+                kind, object_id, json.loads(item.proposal), generation))), None)
     if row is None or row.state == "superseded":
         connection.execute(insert(pending).values(source=source, key=key, kind=kind,
             proposal=_json(proposal), object_id=object_id, state="pending"))
@@ -169,8 +192,7 @@ def _values(proposal):
     end = datetime.fromisoformat(proposal["end"])
     return dict(title=proposal["title"], timing_mask=0,
         event_start=stored(start), event_end=stored(end),
-        busy_start=stored(start - timedelta(minutes=proposal["before"])),
-        busy_end=stored(end + timedelta(minutes=proposal["after"])))
+        busy_start=stored(start), busy_end=stored(end))
 
 
 def _write(connection, proposal, target=None):
@@ -231,8 +253,7 @@ def _transfer(old, new, clear_days, *, occurrence=False, lesson=False):
         return True
     return (abs((before.date() - after.date()).days) == 1 and
             before.date().isoformat() in clear_days and before.timetz() == after.timetz() and
-            datetime.fromisoformat(old["end"]) - before == datetime.fromisoformat(new["end"]) - after and
-            old["before"] == new["before"] and old["after"] == new["after"])
+            datetime.fromisoformat(old["end"]) - before == datetime.fromisoformat(new["end"]) - after)
 
 
 def _regular_day(connection, category_id, day):
@@ -307,7 +328,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
                 ("evidence", "category_key", "start", "end")))
 
     def queue_review(kind, proposal):
-        active_reviews.add(_pending_key(kind, None, proposal, None))
+        active_reviews.add(_hash([kind, _identity(proposal)]))
         return _queue(connection, source, kind, proposal)
 
     for review in _layout_reviews(payload):
@@ -343,7 +364,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
                         defaults = next(item for item in catalog if item["key"] == category.slug)
                         review.update(category_id=category.id, category_key=category.slug,
                             end=candidate.end.replace(tzinfo=MOSCOW).isoformat(),
-                            before=candidate.buffer_before_minutes, after=candidate.buffer_after_minutes,
+                            before=0, after=0,
                             defaults=_defaults(defaults))
                         if candidate.duration_source:
                             review["duration_source"] = candidate.duration_source
@@ -355,7 +376,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
             proposal = dict(category_id=category.id, category_key=category.slug,
                 title=category.name, start=candidate.start.replace(tzinfo=MOSCOW).isoformat(),
                 end=candidate.end.replace(tzinfo=MOSCOW).isoformat(),
-                before=candidate.buffer_before_minutes, after=candidate.buffer_after_minutes)
+                before=0, after=0)
             if (candidate.evidence_fingerprint, category.slug, proposal["start"],
                     proposal["end"]) in dismissed_native:
                 continue
@@ -370,14 +391,16 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
                 "date": day, "reason": "travel_or_vacation"})
         connection.execute(update(pending).where(
             pending.c.source == source, pending.c.state == "pending",
-            pending.c.key.not_in(active_reviews)).values(state="superseded"))
+            pending.c.id.not_in([row.id for row in connection.execute(select(pending).where(
+                pending.c.source == source)) if _hash([row.kind, _identity(json.loads(row.proposal))]) in active_reviews])
+        ).values(state="superseded"))
         report["new_pending"] = connection.scalar(select(func.count()).select_from(pending).where(
             pending.c.id > pending_before, pending.c.source == source))
         return report
     for row in connection.execute(select(pending).where(
         pending.c.source == source, pending.c.state == "pending", pending.c.kind == "add",
     )).all():
-        if _hash(json.loads(row.proposal)) not in proposals:
+        if _hash(_identity(json.loads(row.proposal))) not in {_hash(_identity(item)) for item in proposals.values()}:
             connection.execute(update(pending).where(pending.c.id == row.id).values(state="superseded"))
     for row in connection.execute(select(pending).where(
         pending.c.source == source, pending.c.state == "pending", pending.c.kind == "delete",
@@ -391,12 +414,12 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
         pending.c.source == source, pending.c.state == "pending", pending.c.kind.in_(("review", "ocr_add")),
     )).all():
         proposal = json.loads(row.proposal)
-        if "evidence" in proposal and row.key not in active_reviews:
+        if "evidence" in proposal and _hash([row.kind, _identity(proposal)]) not in active_reviews:
             connection.execute(update(pending).where(pending.c.id == row.id).values(state="superseded"))
     previous = connection.execute(select(objects).where(objects.c.source == source)).all()
     _reconcile_vacations(connection, source, version, marked_days, clear_days, previous, report)
     previous = [row for row in previous if json.loads(row.target)["kind"] != "vacation"]
-    by_signature = {row.signature: row for row in previous}
+    by_signature = {_hash(_identity(json.loads(row.proposal))): row for row in previous}
     # Detect owner edits even on an otherwise unchanged import. Tombstones survive undo.
     guarded = set()
     for row in previous:
@@ -406,8 +429,9 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
             guarded.add(row.id)
             if not row.tombstone:
                 connection.execute(update(objects).where(objects.c.id == row.id).values(tombstone=True))
-    unmatched = [row for row in previous if row.signature not in proposals]
-    new = {key: value for key, value in proposals.items() if key not in by_signature}
+    proposal_identities = {_hash(_identity(item)) for item in proposals.values()}
+    unmatched = [row for row in previous if _hash(_identity(json.loads(row.proposal))) not in proposal_identities]
+    new = {key: value for key, value in proposals.items() if _hash(_identity(value)) not in by_signature}
     occurrences = []
     if proposals:
         starts = [datetime.fromisoformat(item["start"]) for item in proposals.values()]
@@ -416,7 +440,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
         occurrences = list(private_events(read_calendar(connection, window), window, load_work_calendar()))
     consumed = set()
     for signature, proposal in proposals.items():
-        row = by_signature.get(signature)
+        row = by_signature.get(_hash(_identity(proposal)))
         if row is None:
             matches = [old for old in unmatched if old.id not in consumed and
                        not json.loads(old.target).get("ocr") and
@@ -437,7 +461,7 @@ def reconcile(connection, payload: dict, source: str, version: str, *, review_on
                 report["conflicts"] += 1
                 report["pending"] += _queue(connection, source, "conflict", proposal, row.id)
                 continue
-            if row.signature != signature:
+            if _identity(json.loads(row.proposal)) != _identity(proposal):
                 target = _write(connection, proposal, json.loads(row.target))
                 connection.execute(update(objects).where(objects.c.id == row.id).values(
                     signature=signature, proposal=_json(proposal), snapshot=_snapshot(connection, target), version=version))
@@ -563,7 +587,7 @@ def list_pending(database, page: int = 0) -> str:
                     "duplicate_month": "две страницы на месяц; выберите правильную в планере и повторите импорт",
                     "manual_vacation": "сохранено ручное изменение отпуска",
                     "vacation_removed": "отметка отпуска исчезла; подтвердите восстановление работы",
-                    "missing_travel_buffer": "уточните время дороги в категории и повторите импорт",
+                    "missing_travel_buffer": "проверьте категорию и время события",
                     "missing_duration": "задайте длительность категории и повторите импорт",
                     "missing_time": "для дополнительного события укажите фактическое время",
                     "missing_or_ambiguous_time": "укажите точное время события в планере или через /add",
@@ -615,14 +639,11 @@ def resolve_pending(database, id: int, decision: str, *, expected_key: str | Non
                     categories, catalog = _catalog(connection)
                     category = categories.get(proposal["category_key"])
                     if (category is None or category.id != proposal["category_id"] or
-                            (category.name != proposal["title"] and corrected is None) or
-                            (corrected is None and (
-                                (category.before or 0) != proposal["before"] or
-                                (category.after or 0) != proposal["after"]))):
+                            (category.name != proposal["title"] and corrected is None)):
                         raise OwnerError("Категория изменена; повторите импорт перед подтверждением.")
                     if kind in ("ocr_add", "import_add"):
                         defaults = next(item for item in catalog if item["key"] == category.slug)
-                        if proposal["defaults"] != _defaults(defaults):
+                        if not _defaults_match(proposal, defaults):
                             raise OwnerError("Категория изменена; повторите импорт перед подтверждением.")
                         # Reviewed imports never change a recurrence or override an owner decision.
                         if connection.execute(select(routines.c.key).where(

@@ -325,22 +325,13 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
         else:
             results.append(pending("missing_duration", evidence, category_key=_get(category, "key"), start=start))
             continue
-        before, after = _get(category, "before", 0), _get(category, "after", 0)
-        if before is None or after is None:
-            if _get(category, "blocking", True):
-                results.append(pending("missing_travel_buffer", evidence, category_key=_get(category, "key"), start=start))
-                continue
-            before, after = before or 0, after or 0
-        if (duration <= 0 or end.date() != start.date()
-                or not isinstance(before, int) or not isinstance(after, int)
-                or before < 0 or after < 0):
+        if duration <= 0 or end.date() != start.date():
             results.append(pending("unsupported_timing", evidence))
             continue
         needs_review = review_only and not harmless_rasters
         results.append(Candidate(status="pending" if needs_review else "recognized", category_key=_get(category, "key"),
                                  start=start, end=end, duration_minutes=duration,
                                  duration_source="pdf" if match["end"] else "category",
-                                 buffer_before_minutes=before, buffer_after_minutes=after,
                                  blocking=_get(category, "blocking", True),
                                  reason="native_review_complete" if needs_review else "catalog_match",
                                  evidence_fingerprint=evidence))

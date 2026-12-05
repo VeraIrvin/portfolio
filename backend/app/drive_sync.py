@@ -61,7 +61,7 @@ RETRYABLE_FAILURES = frozenset({
     "drive_scope", "drive_file_permission", "drive_policy", "drive_api_disabled",
     "dropbox_transport", "dropbox_timeout",
 })
-RECOGNITION_VERSION = 7
+RECOGNITION_VERSION = 8
 MAX_OCR_REUSE_BYTES = 512 * 1024
 OCR_ENV = (
     "SCHEDULE_PLANNER_OCR", "SCHEDULE_PLANNER_TESSERACT",

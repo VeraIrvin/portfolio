@@ -10,7 +10,6 @@ from app.work_calendar import WorkCalendar
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 DAY = timedelta(days=1)
-TRIP_BUFFER = timedelta(hours=24)
 WorkKind = Literal["working", "nonworking", "short", "transferred"]
 RoutineMode = Literal["regular", "work", "transfer"]
 TripPolicy = Literal["keep", "overlap", "day"]
@@ -76,6 +75,10 @@ class EventTiming:
     event: Span
     busy: Span
 
+    def __post_init__(self) -> None:
+        # Retain the legacy attribute without allowing it to extend occupancy.
+        object.__setattr__(self, "busy", self.event)
+
 
 def event_timing(
     category: CategorySpec,
@@ -93,18 +96,7 @@ def event_timing(
             raise ValueError("Event duration is required")
         end = start + timedelta(minutes=category.duration)
     event = Span(start, end)
-    if busy_start is None:
-        if category.before is None:
-            raise ValueError("Departure time is required")
-        busy_start = event.start - timedelta(minutes=category.before)
-    if busy_end is None:
-        if category.after is None:
-            raise ValueError("Return time is required")
-        busy_end = event.end + timedelta(minutes=category.after)
-    busy = Span(busy_start, busy_end)
-    if busy.start > event.start or busy.end < event.end:
-        raise ValueError("Busy time must contain the event")
-    return EventTiming(event, busy)
+    return EventTiming(event, event)
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,10 +150,7 @@ class Trip:
 
     @property
     def timing(self) -> EventTiming:
-        return EventTiming(
-            self.away,
-            Span(self.away.start - TRIP_BUFFER, self.away.end + TRIP_BUFFER),
-        )
+        return EventTiming(self.away, self.away)
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,9 +190,8 @@ def private_events(inputs: CalendarInputs, window: Span, calendar: WorkCalendar)
                 item.title if item.title is not None else routine.title, routine.category_key,
             )
 
-    # Buffers can extend into adjacent days; the catalog limits each to one day.
-    candidates = Span(window.start - 2 * DAY, window.end + DAY)
-    for day in local_days(candidates):
+    # Include the previous local day for overnight occurrences.
+    for day in local_days(window, previous=True):
         work = inputs.work_overrides.get(day)
         if work is None:
             work = calendar.kind(day)

@@ -67,6 +67,11 @@ class AddEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class AddEvents:
+    events: tuple[AddEvent, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Move:
     ref: str
     times: Times
@@ -110,7 +115,7 @@ class SaveTrip:
     category: str | None = None
 
 
-Action = AddEvent | Move | Cancel | SetCategory | SetRoutine | CancelRoutine | Vacation | SaveTrip
+Action = AddEvent | AddEvents | Move | Cancel | SetCategory | SetRoutine | CancelRoutine | Vacation | SaveTrip
 
 
 @dataclass(frozen=True, slots=True)

@@ -122,9 +122,7 @@ def test_vacation_range_suppresses_work_including_saturday_but_keeps_personal_ti
         ("r:personal:2027-02-19", instant("2027-02-19T18:00")),
         ("r:personal:2027-02-20", instant("2027-02-20T18:00")),
     ]
-    assert result[0].timing.busy == Span(
-        instant("2027-02-19T12:30"), instant("2027-02-19T14:45"),
-    )
+    assert result[0].timing.busy == result[0].timing.event
 
 
 @pytest.mark.parametrize("manual", (False, True))
@@ -169,12 +167,12 @@ def test_appointment_timing_defaults_and_explicit_values() -> None:
     start = instant("2027-01-11T16:20")
     timing = event_timing(category, start)
     assert timing.event == Span(start, instant("2027-01-11T17:35"))
-    assert timing.busy == Span(instant("2027-01-11T15:45"), instant("2027-01-11T18:20"))
+    assert timing.busy == timing.event
     explicit = event_timing(
         category, start, end=instant("2027-01-11T18:50"),
         busy_start=instant("2027-01-11T16:00"), busy_end=instant("2027-01-11T19:00"),
     )
-    assert explicit.busy == Span(instant("2027-01-11T16:00"), instant("2027-01-11T19:00"))
+    assert explicit.busy == explicit.event
     assert explicit.event.end == instant("2027-01-11T18:50")
     floating = CategorySpec("#FFFFFF", duration=45)
     for hour in (13, 17):
@@ -182,11 +180,12 @@ def test_appointment_timing_defaults_and_explicit_values() -> None:
         assert event_timing(floating, actual).event == Span(actual, actual + timedelta(minutes=45))
     with pytest.raises(ValueError, match="duration"):
         event_timing(A, start)
-    with pytest.raises(ValueError, match="Departure"):
-        event_timing(CategorySpec("#FFFFFF", duration=30, before=None), start)
+    assert event_timing(CategorySpec("#FFFFFF", duration=30, before=None), start).busy == Span(
+        start, start + timedelta(minutes=30),
+    )
 
 
-def test_trip_buffers_preserve_independent_events_and_buffer_day_routines() -> None:
+def test_trip_actual_interval_preserves_independent_events_and_adjacent_routines() -> None:
     window = Span(instant("2027-01-14T09:00"), instant("2027-01-19T09:00"))
     depart, arrive = instant("2027-01-15T12:00"), instant("2027-01-17T15:00")
     trip = Trip(A, Span(depart, arrive))
@@ -195,7 +194,7 @@ def test_trip_buffers_preserve_independent_events_and_buffer_day_routines() -> N
     work = Routine("work", B, frozenset({4}), time(13), time(14), mode="work")
     explicit = Event(B, event_timing(B, instant("2027-01-17T12:00"), end=instant("2027-01-17T13:00")))
     confirmed = samples(window, routines=(exercise, lesson, work), trips=(trip,), events=(explicit,))
-    assert trip.timing.busy == Span(depart - timedelta(days=1), arrive + timedelta(days=1))
+    assert trip.timing.busy == Span(depart, arrive)
     assert explicit in confirmed
     assert [event.timing.event.start for event in confirmed if event.category == B] == [
         explicit.timing.event.start, instant("2027-01-14T16:00"), instant("2027-01-15T13:00"),

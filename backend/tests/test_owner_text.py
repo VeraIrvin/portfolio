@@ -1,11 +1,12 @@
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 
 from app.calendar_domain import EventTiming, Span, local_at
-from app.owner_text import pages, parse
+from app.owner_text import event_text, pages, parse
 from app.owner_types import (
     AddEvent,
+    AddEvents,
     Cancel,
     Move,
     OwnerCategory,
@@ -30,32 +31,28 @@ def test_today_cancellation_targets_original_occurrence():
     assert value.action == Cancel("r:lab:2026-12-03")
 
 
-def test_weekday_add_requires_exact_date_selection():
+def test_weekday_add_uses_nearest_date_without_reentry():
     value = parsed("В субботу с 14 до 17 лаборатория")
-    assert value.action is None
-    assert [label for label, _ in value.choices] == ["2026-12-05", "2026-12-12"]
-    action = parsed(value.choices[0][1]).action
+    assert value.question is None and not value.choices
+    action = value.action
     assert isinstance(action, AddEvent)
     assert action.times.start == local_at(date(2026, 12, 5), time(14))
     assert action.times.end == local_at(date(2026, 12, 5), time(17))
-    assert action.times.busy_start is None  # resolved atomically from the selected category
+    assert action.times.busy_start is None
 
 
-def test_weekday_move_uses_known_duration_and_exact_date_selection():
+def test_weekday_move_uses_known_duration_without_reentry():
     value = parsed("Перенеси лабораторию на субботу в 11")
-    assert value.action is None
-    # Alias forms resolve event/category names rather than requiring exact spelling.
-    assert value.choices
-    action = parsed(value.choices[0][1]).action
+    assert value.question is None
+    action = value.action
     assert isinstance(action, Move)
     assert action.ref == ENTRY.ref
     assert action.times.end == local_at(date(2026, 12, 5), time(12, 15))
 
 
-def test_vacation_without_year_asks_and_full_year_is_exact():
-    assert parsed("С 21 по 24 декабря отпуск").action is None
-    assert "год" in parsed("С 21 по 24 декабря отпуск").question
-    assert parsed("С 21 по 24 декабря 2026 отпуск").action == Vacation(date(2026, 12, 21), date(2026, 12, 24))
+def test_vacation_infers_current_year_and_honors_explicit_year():
+    assert parsed("С 21 по 24 декабря отпуск").action == Vacation(date(2026, 12, 21), date(2026, 12, 24))
+    assert parsed("С 21 по 24 декабря 2028 отпуск").action == Vacation(date(2028, 12, 21), date(2028, 12, 24))
 
 
 def test_natural_evening_free_query_is_this_moscow_week():
@@ -69,7 +66,7 @@ def test_full_natural_date_needs_no_weekday_guess():
 
 
 @pytest.mark.parametrize("text", [
-    'В субботу с 14 до 17 синтетическая встреча',
+    'В субботу синтетическая встреча',
     'Добавь лабораторию завтра',
     '/add "Лаборатория" 2026-12-09 13:00',
 ])
@@ -88,24 +85,24 @@ def test_move_uses_exact_timing_of_matching_week_even_without_category_duration(
     next_entry = OwnerEntry("r:lab:2026-12-10", "Лаборатория", EventTiming(next_span, next_span), "lab")
     entries = (ENTRY, next_entry)
     value = parse("Перенеси лаборатория на субботу в 11", now=NOW, categories=(category,), entries=entries)
-    assert [day for day, _ in value.choices] == ["2026-12-05", "2026-12-12"]
+    assert value.action is None and len(value.choices) == 2
     action = parse(value.choices[0][1], now=NOW, categories=(category,), entries=entries).action
     assert action.ref == ENTRY.ref
     assert action.times.end == local_at(date(2026, 12, 5), time(12, 15))
 
 
-def test_unknown_buffer_does_not_become_zero():
+def test_legacy_category_margins_do_not_affect_exact_event():
     category = OwnerCategory("lab", "Лаборатория", duration=60, before=None)
-    with pytest.raises(OwnerError, match="дорогу"):
-        parse('/add "Лаборатория" 2026-12-09 13:00 14:00 lab', now=NOW, categories=(category,))
+    action = parse('/add "Лаборатория" 2026-12-09 13:00 14:00 lab', now=NOW, categories=(category,)).action
+    assert action.times == parsed('/add "Лаборатория" 2026-12-09 13:00 14:00 lab').action.times
 
 
-def test_explicit_new_category_does_not_implicitly_remember():
+def test_exact_legacy_arguments_are_inert_without_category_prompt():
     value = parsed('/add "Синтетический семинар" 2026-12-09 13:00 14:00 before=5 after=10')
-    assert value.action.remember is None
-    assert value.new_rule.duration == 60
-    assert value.new_rule.before == 5
-    assert value.action.times.busy_end == local_at(date(2026, 12, 9), time(14, 10))
+    assert value.action.remember is None and value.new_rule is None
+    assert value.action.times.start == local_at(date(2026, 12, 9), time(13))
+    assert value.action.times.end == local_at(date(2026, 12, 9), time(14))
+    assert value.action.times.busy_start is None and value.action.times.busy_end is None
 
 
 @pytest.mark.parametrize("scope, apply", [("new", False), ("future", True)])
@@ -117,9 +114,9 @@ def test_category_changes_have_explicit_existing_scope(scope, apply):
 
 def test_category_duration_edit_keeps_other_settings_and_can_replace_aliases():
     category = OwnerCategory("sample", "Тест", color="#252525", aliases=("пример",), blocking=False)
-    change = parse('/rules set sample "Тест" 30 0 - new', now=NOW, categories=(category,)).action
-    assert (change.draft.color, change.draft.blocking, change.draft.aliases, change.draft.after) == (
-        "#252525", False, ("пример",), None,
+    change = parse('/rules set sample "Тест" 30 new', now=NOW, categories=(category,)).action
+    assert (change.draft.color, change.draft.blocking, change.draft.aliases) == (
+        "#252525", False, ("пример",),
     )
     change = parse('/rules set sample "Тест" 30 0 0 future aliases="один|два"', now=NOW, categories=(category,)).action
     assert change.draft.aliases == ("один", "два")
@@ -165,33 +162,32 @@ def test_edit_title_with_explicit_overnight_dates():
     assert action.times.end == local_at(date(2026, 12, 10), time(0, 30))
 
 
-def test_unknown_natural_title_has_exact_date_choices_and_neutral_buffers():
+def test_unknown_natural_title_needs_no_category_or_date_prompt():
     value = parse("встреча в субботу 17:30-21:30", now=datetime(2098, 6, 12, tzinfo=timezone.utc))
-    assert value.action is None
-    assert value.choices
-    action = parse(value.choices[0][1], now=datetime(2098, 6, 12, tzinfo=timezone.utc)).action
+    assert value.question is None and not value.choices
+    action = value.action
     assert isinstance(action, AddEvent)
     assert action.title == "встреча" and action.category is None
     assert action.times.start.weekday() == 5
     assert action.times.start.time() == time(17, 30)
     assert action.times.end.time() == time(21, 30)
-    assert action.times.busy_start == action.times.start
-    assert action.times.busy_end == action.times.end
+    assert action.times.busy_start is None
+    assert action.times.busy_end is None
     assert action.remember is None
 
 
-def test_natural_exact_date_preserves_title_and_explicit_buffers():
-    value = parsed("Синтетический семинар 2098-06-11 9:00–10:00 дорога 5/7")
+def test_natural_exact_date_preserves_title_without_added_time():
+    value = parsed("Синтетический семинар 2098-06-11 9:00–10:00")
     assert value.action.title == "Синтетический семинар"
     assert value.action.times.start == local_at(date(2098, 6, 11), time(9))
-    assert value.action.times.busy_start == local_at(date(2098, 6, 11), time(8, 55))
+    assert value.action.times.end == local_at(date(2098, 6, 11), time(10))
 
 
-def test_natural_known_category_unknown_buffers_asks_only_for_buffers():
+def test_natural_known_category_never_requires_legacy_margins():
     category = OwnerCategory("sample", "Synthetic", before=None, after=None)
     value = parse("Synthetic 2098-06-11 09:00-10:00", now=NOW, categories=(category,))
-    assert value.action is None
-    assert "дороги" in value.question
+    assert isinstance(value.action, AddEvent)
+    assert value.question is None and value.new_rule is None
 
 
 def test_natural_conflicting_explicit_date_and_weekday_is_not_applied():
@@ -205,8 +201,85 @@ def test_natural_date_and_title_request_only_missing_time():
     assert value.question == "Укажите время начала и окончания, например 09:00–10:00."
 
 
-def test_known_category_explicit_natural_buffers_stay_categorized():
-    value = parsed("Лаборатория 2098-06-11 09:00-10:00 дорога 5/7")
-    assert value.action.category == "lab"
-    assert value.action.times.busy_start == local_at(date(2098, 6, 11), time(8, 55))
-    assert value.new_rule is None
+@pytest.mark.parametrize("dates", [
+    "14 декабря и 15 декабря",
+    "14 и 15 декабря",
+    "14–15 декабря",
+    "14, 15 декабря",
+    "2026-12-14 и 2026-12-15",
+])
+def test_multiple_explicit_dates_share_exact_time_without_reentry(dates):
+    value = parsed(f"Семинар с 10:00 по 19:00 {dates}")
+    assert value.question is None and not value.choices and value.new_rule is None
+    assert isinstance(value.action, AddEvents)
+    assert tuple(event.times.start.date() for event in value.action.events) == (date(2026, 12, 14), date(2026, 12, 15))
+    for event in value.action.events:
+        assert event.title == "Семинар"
+        assert event.times.start.time() == time(10)
+        assert event.times.end.time() == time(19)
+        assert event.times.end - event.times.start == timedelta(hours=9)
+        assert event.remember is None
+
+
+@pytest.mark.parametrize("interval", ["10–19", "с10до19", "10:15-19:45", "с 10:15 по 19:45"])
+def test_compact_intervals_and_russian_dates(interval):
+    fields = event_text(f"Семинар 14 декабря {interval}", reference=NOW.date())
+    assert fields.title == "Семинар" and fields.day == date(2026, 12, 14)
+    assert fields.start == (time(10, 15) if ":" in interval else time(10))
+    assert fields.end == (time(19, 45) if ":" in interval else time(19))
+
+
+@pytest.mark.parametrize("description, expected", [
+    ("2 января", date(2027, 1, 2)),
+    ("2 января 2029", date(2029, 1, 2)),
+    ("2 июля", date(2026, 7, 2)),
+    ("в эту субботу", date(2026, 12, 5)),
+    ("в следующую субботу", date(2026, 12, 12)),
+    ("завтра", date(2026, 12, 4)),
+])
+def test_limited_rollovers_and_relative_weekdays(description, expected):
+    value = parsed(f"Семинар {description} 10:00–11:00")
+    assert value.action.times.start.date() == expected
+
+
+def test_slash_add_accepts_complete_natural_text():
+    value = parsed("/add Семинар с 10:00 по 19:00 14 и 15 декабря")
+    assert isinstance(value.action, AddEvents)
+
+
+def test_title_conjunction_is_not_removed_with_dates():
+    value = parsed("Искусство и дизайн 14 декабря и 15 декабря 10–19")
+    assert tuple(event.title for event in value.action.events) == ("Искусство и дизайн",) * 2
+
+
+def test_cancellation_by_russian_date_and_title_and_reference_choices():
+    assert parsed("Отмени лабораторию 3 декабря").action == Cancel(ENTRY.ref)
+    extra = OwnerEntry("e2", ENTRY.title, ENTRY.timing, ENTRY.category)
+    value = parse("Отмени лабораторию 3 декабря", now=NOW, categories=(CATEGORY,), entries=(ENTRY, extra))
+    assert value.action is None and len(value.choices) == 2
+    assert parsed(value.choices[0][1]).action == Cancel(ENTRY.ref)
+
+
+def test_move_with_explicit_source_and_target_dates_keeps_actual_duration():
+    value = parsed("Перенеси лабораторию 3 декабря на 14 декабря в 11:30")
+    assert value.action.ref == ENTRY.ref
+    assert value.action.times.start == local_at(date(2026, 12, 14), time(11, 30))
+    assert value.action.times.end - value.action.times.start == EVENT.end - EVENT.start
+
+
+def test_unsupported_destructive_text_never_becomes_new_event():
+    value = parsed("Перенеси Семинар 14 декабря 10–19")
+    assert value.action is None and value.question
+
+
+def test_vacation_iso_range_uses_inclusive_endpoints_without_year_prompt():
+    assert parsed("Отпуск с 2026-12-21 по 2026-12-24").action == Vacation(date(2026, 12, 21), date(2026, 12, 24))
+
+
+def test_multiple_explicitly_dated_time_intervals_are_kept_separate():
+    action = parsed("Семинар 14 декабря 10–12 и 15 декабря 14–16").action
+    assert isinstance(action, AddEvents)
+    assert [(event.times.start, event.times.end) for event in action.events] == [
+        (local_at(date(2026, 12, 14), time(10)), local_at(date(2026, 12, 14), time(12))),
+        (local_at(date(2026, 12, 15), time(14)), local_at(date(2026, 12, 15), time(16))),
+    ]

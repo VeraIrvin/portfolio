@@ -1,7 +1,6 @@
 """Deterministic, Moscow-local owner input. No external recognition or inference."""
 from __future__ import annotations
 
-import hashlib
 import re
 import shlex
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from app.calendar_domain import MOSCOW, Span, local_at
 from app.owner_types import (
     Action,
     AddEvent,
+    AddEvents,
     Cancel,
     CancelRoutine,
     CategoryDraft,
@@ -26,18 +26,17 @@ from app.owner_types import (
     Vacation,
 )
 
-HELP = """Время — московское. Изменения сначала показываются с точными датами.
+HELP = """Время — московское. Новые события с точными датами и временем добавляются сразу; переносы и удаления требуют подтверждения.
 /today /week /month — расписание с ID
 /free [YYYY-MM-DD YYYY-MM-DD] [минуты] — свободное время
-/add "Название" YYYY-MM-DD HH:MM HH:MM CATEGORY
-/add "Название" YYYY-MM-DD HH:MM HH:MM before=0 after=0 — новая категория; затем выберите, запомнить ли правило
-/edit ID YYYY-MM-DD HH:MM HH:MM CATEGORY [title="Новое название"]
-Через полночь: /add "Название" YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM CATEGORY (или before=МИН after=МИН). /edit поддерживает те же полные даты.
+/add "Название" YYYY-MM-DD HH:MM HH:MM [CATEGORY]
+/edit ID YYYY-MM-DD HH:MM HH:MM [CATEGORY] [title="Новое название"]
+Через полночь: /add "Название" YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM [CATEGORY]. /edit поддерживает те же полные даты.
 /cancel ID — одно событие или вхождение r:ключ:YYYY-MM-DD
 /routine — список; /routine set KEY CATEGORY 0,2,4 HH:MM HH:MM regular|work|transfer yes|no keep|overlap|day [YYYY-MM-DD YYYY-MM-DD]
 Дни недели: 0=пн, 6=вс, для transfer укажите «-»; yes = пропускать отпуск.
 /routine cancel KEY YYYY-MM-DD — отменить серию с даты (подтверждение)
-/rules — категории; /rules set KEY "Название" МИНУТЫ ДО ПОСЛЕ new|future [#RRGGBB] [yes|no] [aliases="вариант|вариант"]
+/rules — категории; /rules set KEY "Название" МИНУТЫ new|future [#RRGGBB] [yes|no] [aliases="вариант|вариант"]
 new — только новые события; future — также существующие будущие (подтверждение). Последний yes/no — блокирует ли время.
 /trip — список поездок; /trip YYYY-MM-DD HH:MM YYYY-MM-DD HH:MM [ID] — создать/изменить; /cancel tID — удалить
 /vacation YYYY-MM-DD YYYY-MM-DD — отпуск включительно; /vacation remove YYYY-MM-DD YYYY-MM-DD — убрать
@@ -46,10 +45,11 @@ new — только новые события; future — также сущес
 /sync — состояние импорта Goodnotes; /sync reprocess — повторить разбор. /pending — карточки проверки.
 /requests [page N] — открытые заявки; /requests ID — подробности и действия.
 /requests ID counter YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM — другое время (Москва), без брони и автоматической отправки гостю.
-Можно написать: «сегодня не иду в …», «в субботу с 14 до 17 …», «перенеси … на субботу в 12», «с 21 по 24 декабря отпуск», «когда я свободна на этой неделе вечером?». Неоднозначные даты требуют выбора. Для неизвестных длительности и дороги укажите точные данные через /add или /edit. Голосовые не скачиваются."""
+Можно написать: «сегодня не иду в …», «в эту субботу с 14 до 17 …», «Семинар с 10:00 по 19:00 14 и 15 декабря», «перенеси … на 14 декабря в 12», «с 21 по 24 декабря отпуск», «когда я свободна на этой неделе вечером?». Для неоднозначных дат и событий предложим выбор; для нового события нужны название, дата и время начала и окончания. Голосовые не скачиваются."""
 
 MONTHS = {name: n for n, name in enumerate(("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"), 1)}
 WEEKDAYS = {"понедельник": 0, "вторник": 1, "среду": 2, "четверг": 3, "пятницу": 4, "субботу": 5, "воскресенье": 6}
+TIME_INTERVAL_PATTERN = r"(?<![\d:])(?:с\s*)?(\d{1,2}(?::\d{2})?)\s*(?:[-–—]|до|по)\s*(\d{1,2}(?::\d{2})?)(?![\d:])"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,15 +100,12 @@ def _matches(term: str, entry: OwnerEntry, categories: tuple[OwnerCategory, ...]
     return term in entry.title.casefold() or (category is not None and category.key == entry.category)
 
 
-def _times(day: str, start: str, end: str, category: CategoryDraft, end_day: str | None = None) -> Times:
-    if category.before is None or category.after is None:
-        raise OwnerError("Уточните дорогу до и после в /rules; неизвестные буферы не считаются нулевыми.")
-    begin, finish = local_at(date.fromisoformat(day), _clock(start)), local_at(date.fromisoformat(end_day or day), _clock(end))
+def _times(day: str, start: str, end: str, end_day: str | None = None) -> Times:
+    begin = local_at(date.fromisoformat(day), _clock(start))
+    finish = local_at(date.fromisoformat(end_day or day), _clock(end))
     if finish <= begin:
         raise OwnerError("Конец должен быть позже начала. Через полночь укажите обе полные даты: YYYY-MM-DDTHH:MM.")
-    if isinstance(category, OwnerCategory):
-        return Times(begin, finish)
-    return Times(begin, finish, begin - timedelta(minutes=category.before), finish + timedelta(minutes=category.after))
+    return Times(begin, finish)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,43 +115,107 @@ class EventText:
     weekday: int | None
     start: time | None
     end: time | None
-    before: int | None = None
-    after: int | None = None
+    days: tuple[date, ...] = ()
+
+
+def _date_fields(text: str, reference: date) -> tuple[str, tuple[date, ...], int | None]:
+    days: list[date] = []
+    weekday = None
+
+    def month_dates(match: re.Match[str]) -> str:
+        numbers, month, year = match.groups()
+        month_number = MONTHS[month.casefold()]
+        selected_year = int(year) if year else reference.year
+        # Only the nearby New Year boundary implies a different year.
+        if not year and reference.month >= 11 and month_number <= 2:
+            selected_year += 1
+        pieces = re.split(r"\s*(?:,|и)\s*", numbers)
+        for piece in pieces:
+            bounds = re.split(r"\s*(?:[-–—]|по)\s*", piece)
+            first, last = int(bounds[0]), int(bounds[-1])
+            if first > last:
+                raise OwnerError("Конец диапазона дат должен быть не раньше начала.")
+            days.extend(date(selected_year, month_number, number) for number in range(first, last + 1))
+        return "\x00"
+
+    months = "|".join(MONTHS)
+    numbers = r"\d{1,2}(?:(?:\s*(?:[-–—]|по)\s*\d{1,2})|(?:\s*(?:,|и)\s*\d{1,2})*)"
+    text = re.sub(rf"(?<![\w:–—-])(?<![-–—]\s)(?:с\s+|на\s+|в\s+)?({numbers})\s+({months})(?:\s+(\d{{4}})(?!\d))?(?!\w)", month_dates, text, flags=re.I)
+
+    def iso_day(match: re.Match[str]) -> str:
+        days.append(date.fromisoformat(match[1]))
+        return "\x00"
+
+    text = re.sub(r"(?<![\w:])(?:на\s+|в\s+)?(\d{4}-\d{2}-\d{2})(?![\w-])", iso_day, text)
+
+    def relative_day(match: re.Match[str]) -> str:
+        nonlocal weekday
+        modifier, value = match.groups()
+        value = value.casefold()
+        if value in {"сегодня", "завтра", "послезавтра"}:
+            days.append(reference + timedelta(days={"сегодня": 0, "завтра": 1, "послезавтра": 2}[value]))
+        else:
+            target = WEEKDAYS[value]
+            if modifier:
+                monday = reference - timedelta(days=reference.weekday())
+                candidate = monday + timedelta(days=target + (7 if modifier.casefold().startswith("след") else 0))
+                days.append(candidate)
+            elif weekday is not None and weekday != target:
+                raise OwnerError("Уточните даты для дней недели.")
+            else:
+                weekday = target
+        return "\x00"
+
+    pattern = r"(?<!\w)(?:(?:в|на)\s+)?(?:(эту|этот|этой|следующую|следующий|следующей)\s+)?(сегодня|завтра|послезавтра|" + "|".join(WEEKDAYS) + r")(?!\w)"
+    text = re.sub(pattern, relative_day, text, flags=re.I)
+    unique = tuple(dict.fromkeys(days))
+    if unique and weekday is not None and any(day.weekday() != weekday for day in unique):
+        raise OwnerError("Дата и день недели расходятся. Выберите точную дату.")
+    text = re.sub(r"\x00(?:\s*(?:и|,|[-–—]|по|до|с)\s*\x00)*", " ", text)
+    return text, unique, weekday
 
 
 def event_text(text: str, *, reference: date) -> EventText:
     """Extract explicit local event fields without inventing category or duration."""
-    remaining = text.strip().rstrip(".!?")
-    before = after = None
-    buffers = re.search(r"(?:^|\s+)(?:before=(\d{1,4})\s+after=(\d{1,4})|дорога\s+(\d{1,4})\s*[/,]\s*(\d{1,4})(?:\s+мин(?:ут)?)?)$", remaining, re.I)
-    if buffers:
-        before, after = map(int, buffers.groups()[:2] if buffers[1] is not None else buffers.groups()[2:])
-        remaining = remaining[:buffers.start()]
-    clock = r"(\d{1,2}(?::\d{2})?)"
-    interval = re.search(rf"(?<![\d:–—-])(?:с\s+)?{clock}\s*(?:[-–—]|до)\s*{clock}(?![\d:–—-])", remaining, re.I)
+    remaining, days, weekday = _date_fields(text.strip().rstrip(".!?"), reference)
+    interval = re.search(TIME_INTERVAL_PATTERN, remaining, re.I)
     start = end = None
     if interval:
         start, end = _clock(interval[1]), _clock(interval[2])
         remaining = remaining[:interval.start()] + " " + remaining[interval.end():]
-    if re.search(r"\d{1,2}:\d", remaining) or re.search(r"\b(?:before|after)=", remaining):
-        raise OwnerError("Укажите время начала и окончания, например 09:00–10:00; дорогу — «дорога 5/10».")
-    days = []
-    weekday = None
-    pattern = r"(?<!\w)(?:в\s+|на\s+)?(\d{4}-\d{2}-\d{2}|сегодня|завтра|послезавтра|" + "|".join(WEEKDAYS) + r")(?!\w)"
-    for match in re.finditer(pattern, remaining, re.I):
-        value = match[1].casefold()
-        if value in WEEKDAYS:
-            if weekday is not None:
-                raise OwnerError("Укажите одну точную дату события.")
-            weekday = WEEKDAYS[value]
-        else:
-            days.append(reference + timedelta(days={"сегодня": 0, "завтра": 1, "послезавтра": 2}[value])
-                        if value in {"сегодня", "завтра", "послезавтра"} else date.fromisoformat(value))
-    if len(days) > 1 or (days and weekday is not None and days[0].weekday() != weekday):
-        raise OwnerError("Дата и день недели расходятся. Укажите точную дату YYYY-MM-DD.")
-    remaining = re.sub(pattern, " ", remaining, flags=re.I)
+    if interval and re.search(TIME_INTERVAL_PATTERN, remaining, re.I):
+        raise OwnerError("Укажите один общий интервал времени для перечисленных дат.")
+    if re.search(r"\d{1,2}:\d", remaining):
+        raise OwnerError("Укажите один интервал времени, например 09:00–10:00.")
     title = re.sub(r"^(?:добавь(?:те)?|запиши(?:те)?)\s+", "", remaining.strip(), flags=re.I)
-    return EventText(" ".join(title.split()), days[0] if days else None, weekday, start, end, before, after)
+    title = " ".join(title.strip(" ,;").split())
+    return EventText(title, days[0] if days else None, weekday, start, end, days)
+
+
+def _named_events(fields: EventText, title: str, today: date,
+                  categories: tuple[OwnerCategory, ...]) -> tuple[AddEvent, ...]:
+    category = _category(title, categories)
+    days = fields.days or (today + timedelta(days=(fields.weekday - today.weekday()) % 7),)
+    start, end = fields.start.strftime("%H:%M"), fields.end.strftime("%H:%M")
+    return tuple(AddEvent(title, _times(day.isoformat(), start, end), category.key if category else None)
+                 for day in days)
+
+
+def _separate_slots(text: str, today: date, categories: tuple[OwnerCategory, ...]) -> AddEvents | None:
+    parts = re.split(r"\s+(?:и|а)\s+|;\s*", text, flags=re.I)
+    if len(parts) < 2:
+        return None
+    title = ""
+    events = []
+    for part in parts:
+        fields = event_text(part, reference=today)
+        if fields.start is None or (fields.day is None and fields.weekday is None):
+            return None
+        title = fields.title or title
+        if not title:
+            return None
+        events.extend(_named_events(fields, title, today, categories))
+    return AddEvents(tuple(events))
 
 
 def parse(text: str, *, now: datetime, categories: tuple[OwnerCategory, ...] = (), entries: tuple[OwnerEntry, ...] = ()) -> Parsed:
@@ -171,6 +232,8 @@ def _parse(text: str, now: datetime, categories: tuple[OwnerCategory, ...], entr
     if not args:
         return Parsed(question="Пришлите текст или /help.")
     command = args[0].split("@")[0].lower()
+    if command == "/add" and not (len(args) >= 4 and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?", args[2])):
+        return _parse(text.partition(" ")[2], now, categories, entries)
     if command.startswith("/"):
         if command in {"/start", "/help", "/today", "/week", "/month", "/link", "/mini"}:
             return Parsed(query=(command[1:],))
@@ -190,53 +253,49 @@ def _parse(text: str, now: datetime, categories: tuple[OwnerCategory, ...], entr
             if len(values) == 2:
                 return Parsed(action=Vacation(date.fromisoformat(values[0]), date.fromisoformat(values[1]), remove))
         end_day = None
+        if command in {"/add", "/edit"}:
+            # Old exact commands may carry inert compatibility arguments.
+            if len(args) >= 3 and re.fullmatch(r"before=\d+", args[-2]) and re.fullmatch(r"after=\d+", args[-1]):
+                args = args[:-2]
         new_title = None
-        if command == "/edit" and len(args) in {6, 7} and args[-1].startswith("title="):
+        if command == "/edit" and len(args) in {5, 6, 7} and args[-1].startswith("title="):
             new_title = args.pop()[6:]
             if not new_title:
                 raise OwnerError("Новое название не может быть пустым.")
-        if command in {"/add", "/edit"} and len(args) in {5, 6} and "T" in args[2] and "T" in args[3]:
+        if command in {"/add", "/edit"} and len(args) in {4, 5} and "T" in args[2] and "T" in args[3]:
             if not all(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", v) for v in args[2:4]):
                 raise OwnerError("Полные даты: YYYY-MM-DDTHH:MM, московское время без смещения.")
             start_day, start_clock = args[2].split("T")
             end_day, end_clock = args[3].split("T")
             args = [args[0], args[1], start_day, start_clock, end_clock, *args[4:]]
-        if command in {"/add", "/edit"} and len(args) in {6, 7}:
+        if command in {"/add", "/edit"} and len(args) in {5, 6}:
             title, day, begin, end = args[1:5]
-            draft = None
-            if len(args) == 7:
-                if command == "/edit" or not args[5].startswith("before=") or not args[6].startswith("after="):
-                    raise OwnerError("Для /edit укажите существующую CATEGORY; для новой категории — before=МИН after=МИН.")
-                before, after = int(args[5][7:]), int(args[6][6:])
-                key = "manual-" + hashlib.sha256(title.casefold().encode()).hexdigest()[:16]
-                duration = int((local_at(date.fromisoformat(end_day or day), _clock(end)) - local_at(date.fromisoformat(day), _clock(begin))).total_seconds() // 60)
-                draft = CategoryDraft(key, title, duration=duration, before=before, after=after)
-                category = draft
-            else:
-                category = _category(args[5], categories)
-                if category is None:
-                    raise OwnerError("Категория не найдена. /rules — список; для нового события укажите before=МИН after=МИН.")
-            times = _times(day, begin, end, category, end_day)
+            category = _category(args[5], categories) if len(args) == 6 else None
+            if len(args) == 6 and category is None:
+                raise OwnerError("Категория не найдена. /rules — список категорий.")
+            times = _times(day, begin, end, end_day)
             if command == "/edit":
-                return Parsed(action=Move(title, times, new_title, category.key))
-            return Parsed(action=AddEvent(title, times, category.key if draft is None else None), new_rule=draft)
+                return Parsed(action=Move(title, times, new_title, category.key if category else None))
+            return Parsed(action=AddEvent(title, times, category.key if category else None))
         if command == "/rules":
             if len(args) == 1:
                 return Parsed(query=("rules",))
             explicit_aliases = None
-            if len(args) > 8 and args[-1].startswith("aliases="):
+            if args[-1].startswith("aliases="):
                 raw = args.pop().partition("=")[2].strip()
                 explicit_aliases = tuple(part.strip() for part in raw.split("|")) if raw else ()
+            if len(args) >= 6 and args[1] == "set" and args[5] in {"new", "future"}:
+                args[5:5] = ["0", "0"]
             if len(args) in {8, 9, 10} and args[1] == "set" and args[7] in {"new", "future"}:
                 if len(args) == 10 and args[9] not in {"yes", "no"}:
                     raise OwnerError("Блокировка: yes или no.")
                 old = next((category for category in categories if category.key == args[2]), None)
-                duration, before, after = (None if item == "-" else int(item) for item in args[4:7])
+                duration = None if args[4] == "-" else int(args[4])
                 draft = CategoryDraft(
                     args[2], args[3],
                     color=args[8] if len(args) >= 9 else old.color if old else "#C6CBD3",
                     aliases=explicit_aliases if explicit_aliases is not None else old.aliases if old else (),
-                    duration=duration, before=before, after=after,
+                    duration=duration,
                     blocking=args[9] == "yes" if len(args) == 10 else old.blocking if old else True,
                 )
                 return Parsed(action=SetCategory(draft, apply_existing=args[7] == "future"))
@@ -257,77 +316,77 @@ def _parse(text: str, now: datetime, categories: tuple[OwnerCategory, ...], entr
     if re.fullmatch(r"когда я свобод(?:на|ен) на этой неделе вечером", lower):
         monday = today - timedelta(days=today.weekday())
         return Parsed(query=("free", monday.isoformat(), (monday + timedelta(days=6)).isoformat(), "evening"))
-    match = re.fullmatch(r"с (\d{1,2}) по (\d{1,2}) ([а-я]+)(?: (\d{4}))? отпуск", lower)
-    if match:
-        first, last, month, year = match.groups()
-        if month not in MONTHS:
-            raise OwnerError("Уточните месяц и год отпуска.")
-        if year is None:
-            return Parsed(question="Уточните год отпуска: /vacation YYYY-MM-DD YYYY-MM-DD. Год не выбирается автоматически.")
-        return Parsed(action=Vacation(date(int(year), MONTHS[month], int(first)), date(int(year), MONTHS[month], int(last))))
-    match = re.fullmatch(r"сегодня не иду (?:в|на) (.+)", lower)
-    if match:
-        term = match[1]
-        found = [e for e in entries if e.timing.event.start.astimezone(MOSCOW).date() == today and _matches(term, e, categories)]
+    if "отпуск" in lower:
+        remaining, days, weekday = _date_fields(lower, today)
+        if weekday is None and days and not re.sub(r"\b(?:отпуск|с|по|до|в|на)\b|[\s,–—-]", "", remaining):
+            consecutive = days == tuple(days[0] + timedelta(days=n) for n in range(len(days)))
+            explicit_range = len(days) == 2 and re.search(r"\s(?:по|до)\s", lower) and days[0] <= days[1]
+            if consecutive or explicit_range:
+                return Parsed(action=Vacation(days[0], days[-1]))
+        return Parsed(question="На какие даты нужен отпуск? Например: «отпуск с 21 по 24 декабря».")
+
+    cancel = re.match(r"^(?:отмени(?:те)?|удали(?:те)?|(?:сегодня\s+)?не иду(?:\s+в|\s+на)?)\s+(.+)$", lower)
+    if cancel:
+        source = ("сегодня " if lower.startswith("сегодня ") else "") + cancel[1]
+        term, days, weekday = _date_fields(source, today)
+        term = " ".join(term.strip(" ,").split())
+        term = re.sub(r"^(?:в|на)\s+", "", term)
+        if len(days) > 1:
+            return Parsed(question="Какое одно событие отменить? Выберите дату и название.")
+        found = [entry for entry in entries if term and (entry.ref.casefold() == term or _matches(term, entry, categories))
+                 and (not days or entry.timing.event.start.astimezone(MOSCOW).date() == days[0])
+                 and (weekday is None or entry.timing.event.start.astimezone(MOSCOW).weekday() == weekday)]
         if len(found) == 1:
             return Parsed(action=Cancel(found[0].ref))
-        return Parsed(question="Уточните ID вхождения из /today и отправьте /cancel ID. Совпадений: " + str(len(found)))
-    fields = None if lower.startswith("перенеси ") else event_text(text, reference=today)
-    if fields is not None and fields.start is not None:
+        return _entry_choices(found, "Какое событие отменить? Выберите ID и дату.", lambda entry: shlex.join(("/cancel", entry.ref)))
+
+    move = re.fullmatch(r"перенеси(?:те)?\s+(.+?)\s+на\s+(.+?)\s+в\s+(\d{1,2}(?::\d{2})?)", lower)
+    if move:
+        source, source_days, source_weekday = _date_fields(move[1], today)
+        source = " ".join(source.strip().split())
+        remaining, days, weekday = _date_fields(move[2], today)
+        if remaining.strip() or len(days) > 1 or (not days and weekday is None):
+            return Parsed(question="На какую дату перенести? Например: «перенеси Синтетический семинар на 14 декабря в 12».")
+        candidates = days or (today + timedelta(days=(weekday - today.weekday()) % 7),)
+        found = [entry for entry in entries if source and (entry.ref.casefold() == source or _matches(source, entry, categories))
+                 and (not source_days or entry.timing.event.start.astimezone(MOSCOW).date() in source_days)
+                 and (source_weekday is None or entry.timing.event.start.astimezone(MOSCOW).weekday() == source_weekday)]
+        choices = []
+        actions = []
+        for candidate in candidates:
+            matching = found
+            for entry in matching:
+                start = local_at(candidate, _clock(move[3]))
+                finish = start + (entry.timing.event.end - entry.timing.event.start)
+                action = Move(entry.ref, Times(start, finish))
+                actions.append(action)
+                command = shlex.join(("/edit", entry.ref, start.strftime("%Y-%m-%dT%H:%M"), finish.strftime("%Y-%m-%dT%H:%M")))
+                label = candidate.isoformat() if len(matching) == 1 else f"{entry.ref} · {entry.title} → {candidate.isoformat()}"
+                choices.append((label, command))
+        if len(actions) == 1:
+            return Parsed(action=actions[0])
+        if choices:
+            return Parsed(question="Какое событие и дату вы имеете в виду?", choices=tuple(choices))
+        return _entry_choices(found, "Не найдено однозначного события. Выберите ID и исходную дату из /month.", lambda entry: f"перенеси {entry.ref} на {candidates[0].isoformat()} в {move[3]}")
+    if lower.startswith(("перенеси", "отмени", "удали", "не иду")):
+        return Parsed(question="Уточните название или ID события и дату. Например: «отмени Семинар 14 декабря» или «перенеси Семинар на 15 декабря в 12».")
+    if batch := _separate_slots(text, today, categories):
+        return Parsed(action=batch)
+
+    fields = event_text(text, reference=today)
+    if fields.start is not None:
         if not fields.title:
             return Parsed(question="Как назвать событие?")
         if fields.day is None and fields.weekday is None:
-            return Parsed(question="На какую дату? Укажите YYYY-MM-DD или день недели.")
-        category = _category(fields.title, categories)
-        if category is not None and fields.before is None and (category.before is None or category.after is None):
-            return Parsed(question="Сколько минут дороги до и после? Допишите «дорога 5/10».")
-        day = fields.day or today + timedelta(days=(fields.weekday - today.weekday()) % 7)
-        if fields.day is not None:
-            buffers = CategoryDraft("", fields.title, before=fields.before or 0, after=fields.after or 0)
-            timing_category = category if category is not None and fields.before is None else buffers
-            times = _times(day.isoformat(), fields.start.strftime("%H:%M"), fields.end.strftime("%H:%M"), timing_category)
-            return Parsed(action=AddEvent(fields.title, times, category.key if category else None))
-        choices = []
-        for candidate in (day, day + timedelta(days=7)):
-            value = f"{fields.title} {candidate.isoformat()} {fields.start:%H:%M}-{fields.end:%H:%M}"
-            if fields.before is not None:
-                value += f" дорога {fields.before}/{fields.after}"
-            choices.append((candidate.isoformat(), value))
-        return Parsed(question="Какую точную дату вы имеете в виду?", choices=tuple(choices))
-    if fields is not None and (fields.day is not None or fields.weekday is not None):
+            return Parsed(question="На какую дату? Укажите дату или день недели.")
+        events = _named_events(fields, fields.title, today, categories)
+        return Parsed(action=events[0] if len(events) == 1 else AddEvents(events))
+    if fields.day is not None or fields.weekday is not None:
         return Parsed(question=("Укажите время начала и окончания, например 09:00–10:00."
                                 if fields.title else "Укажите название и время начала и окончания."))
-    # Moving an existing entry still needs an exact date choice.
-    move = re.fullmatch(r"перенеси (.+) на ([а-я]+|\d{4}-\d{2}-\d{2}) в (\d{1,2}(?::\d{2})?)", lower)
-    if move:
-        weekday = move[2]
-        exact = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", weekday))
-        if not exact and weekday not in WEEKDAYS:
-            raise OwnerError("Укажите точную дату YYYY-MM-DD.")
-        day = date.fromisoformat(weekday) if exact else today + timedelta(days=(WEEKDAYS[weekday] - today.weekday()) % 7)
-        choices = []
-        for candidate in ((day,) if exact else (day, day + timedelta(days=7))):
-            monday = candidate - timedelta(days=candidate.weekday())
-            found = []
-            for entry in entries:
-                original = (date.fromisoformat(entry.ref.rsplit(":", 1)[1]) if entry.ref.startswith("r:")
-                            else entry.timing.event.start.astimezone(MOSCOW).date())
-                if monday <= original < monday + timedelta(days=7) and _matches(move[1], entry, categories):
-                    found.append(entry)
-            if len(found) != 1:
-                continue
-            entry = found[0]
-            category = _category(entry.category, categories)
-            if category is None:
-                continue
-            start = local_at(candidate, _clock(move[3]))
-            finish = start + (entry.timing.event.end - entry.timing.event.start)
-            value = shlex.join(("/edit", entry.ref, start.strftime("%Y-%m-%dT%H:%M"),
-                                finish.strftime("%Y-%m-%dT%H:%M"), category.key))
-            choices.append((candidate.isoformat(), value))
-        if not choices:
-            return Parsed(question="Уточните ID события через /week или /month, затем /edit ID YYYY-MM-DD HH:MM HH:MM CATEGORY.")
-        if exact:
-            return _parse(choices[0][1], now, categories, entries)
-        return Parsed(question="Какую точную дату вы имеете в виду?", choices=tuple(choices))
-    return Parsed(question="Нужны точные дата, время, длительность и дорога. /help — поддерживаемые форматы; ничего не изменено.")
+    return Parsed(question="Нужны название, дата и время начала и окончания. Например: «Семинар 14 декабря 10:00–19:00».")
+
+
+def _entry_choices(entries: list[OwnerEntry], question: str, command) -> Parsed:
+    choices = tuple((f"{entry.ref} · {entry.title} · {entry.timing.event.start.astimezone(MOSCOW):%Y-%m-%d %H:%M}", command(entry)) for entry in entries)
+    return Parsed(question=question, choices=choices)

@@ -17,7 +17,7 @@ from aiogram.types import Update
 from app.calendar_domain import free_spans
 from app.meeting_requests import MeetingError
 from app.owner_bot import build_dispatcher, review_notification
-from app.owner_types import OwnerError, Preview, Receipt
+from app.owner_types import AddEvents, OwnerError, Preview, Receipt
 from app.planner_review import MissingReviewTime
 from app.run_owner_bot import sync_notice_loop
 from app.sync_notices import Notice
@@ -237,20 +237,19 @@ def test_start_subscribes_and_voice_never_downloads():
     asyncio.run(scenario())
 
 
-def test_new_rule_is_explicit_and_choices_are_mutually_exclusive():
+def test_complete_message_with_two_dates_applies_one_batch_and_offers_one_undo():
     async def scenario():
         service, session, _, bot, dispatcher = harness()
-        await feed(bot, dispatcher, message=message('/add "Лаборатория" 2026-12-10 14:00 15:00 before=10 after=20'))
-        remember, once = buttons(session)
-        assert service.applied == []
-        await feed(bot, dispatcher, callback_query=callback(once))
-        confirm = buttons(session)[0]
-        await feed(bot, dispatcher, callback_query=callback(remember))
-        assert "использована" in sent(session)[-1].text
-        await feed(bot, dispatcher, callback_query=callback(confirm))
-        assert service.applied[0].remember is None
-        undo = buttons(session)[0]
-        await feed(bot, dispatcher, callback_query=callback(undo))
+        await feed(bot, dispatcher, message=message("/add"))
+        await feed(bot, dispatcher, message=message("Семинар с 10:00 по 19:00 14 декабря и 15 декабря"))
+        batch, = service.applied
+        assert isinstance(batch, AddEvents)
+        assert [(event.times.start.isoformat(), event.times.end.isoformat()) for event in batch.events] == [
+            ("2026-12-14T10:00:00+03:00", "2026-12-14T19:00:00+03:00"),
+            ("2026-12-15T10:00:00+03:00", "2026-12-15T19:00:00+03:00"),
+        ]
+        assert len(sent(session)) == 2
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Отменить изменение")))
         assert ("undo", 12) in service.calls
     asyncio.run(scenario())
 
@@ -275,16 +274,13 @@ def test_unknown_owner_callback_is_neutral():
     asyncio.run(scenario())
 
 
-def test_remember_rule_is_attached_only_after_explicit_choice():
+def test_duplicate_receipt_does_not_offer_undo_for_an_unrelated_change():
     async def scenario():
         service, session, _, bot, dispatcher = harness()
-        await feed(bot, dispatcher, message=message('/add "Лаборатория" 2026-12-10 14:00 15:00 before=10 after=20'))
-        await feed(bot, dispatcher, callback_query=callback(buttons(session)[0]))
-        assert service.applied == []
-        await feed(bot, dispatcher, callback_query=callback(buttons(session)[0]))
-        assert service.applied[0].remember.name == "Лаборатория"
-        assert service.applied[0].remember.duration == 60
-        assert service.applied[0].remember.after == 20
+        service.apply = lambda *args, **kwargs: Receipt(0, "Уже есть.")
+        await feed(bot, dispatcher, message=message("Семинар завтра 14:00–15:00"))
+        result, = sent(session)
+        assert result.text == "Уже есть." and result.reply_markup is None
     asyncio.run(scenario())
 
 
@@ -421,7 +417,7 @@ def test_request_counter_is_explicit_confirmed_and_never_messages_guest():
         _, session, _, bot, dispatcher = harness(meeting_requests=requests)
         await feed(bot, dispatcher, message=message("/requests 7"))
         await feed(bot, dispatcher, callback_query=callback(buttons(session)[2]))
-        assert "YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM" in sent(session)[-1].text
+        assert "Напишите другое время" in sent(session)[-1].text
         assert not requests.decisions
         await feed(bot, dispatcher, message=message("/requests 7 counter 2026-12-10T23:37 2026-12-11T00:42"))
         confirm = buttons(session)[0]
@@ -443,6 +439,22 @@ def test_request_counter_is_explicit_confirmed_and_never_messages_guest():
         assert result.parse_mode is None
         assert result.link_preview_options is not None and result.link_preview_options.is_disabled
         assert all(call.chat_id == OWNER for call in sent(session))
+    asyncio.run(scenario())
+
+
+def test_request_counter_accepts_plain_text_without_another_prompt():
+    async def scenario():
+        requests = Requests()
+        _, session, _, bot, dispatcher = harness(meeting_requests=requests)
+        await feed(bot, dispatcher, message=message("/requests 7"))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Предложить другое время")))
+        await feed(bot, dispatcher, message=message("10 декабря с 16:00 по 17:00"))
+        decision, = requests.decisions
+        assert decision[:3] == (7, "counter", 3)
+        assert decision[3].start.isoformat() == "2026-12-10T13:00:00+00:00"
+        assert decision[3].end.isoformat() == "2026-12-10T14:00:00+00:00"
+        assert "Бот ничего не отправил гостю" in sent(session)[-1].text
+        assert sent(session)[-1].reply_markup is None
     asyncio.run(scenario())
 
 
@@ -690,7 +702,7 @@ def test_end_only_reply_asks_for_missing_start_once_and_clears_used_buttons():
     class NeedsStart(Reviews):
         def apply_correction(self, item, key, text):
             if text == "встреча закончится в 21:30":
-                raise MissingReviewTime("встреча", date(2026, 12, 5), None, time(21, 30), None, None)
+                raise MissingReviewTime("встреча", date(2026, 12, 5), None, time(21, 30))
             return super().apply_correction(item, key, text)
 
     async def scenario():
@@ -710,6 +722,19 @@ def test_end_only_reply_asks_for_missing_start_once_and_clears_used_buttons():
         assert reviews.corrections == [(reviews.item.id, reviews.item.key, "встреча 2026-12-05 17:30–21:30")]
         edit, = [method for method in session.calls if isinstance(method, EditMessageReplyMarkup)]
         assert edit.message_id == query["message"]["message_id"] and edit.reply_markup is None
+    asyncio.run(scenario())
+
+
+def test_labeled_reply_directly_after_pending_applies_to_the_shown_card():
+    async def scenario():
+        reviews = Reviews()
+        service, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, message=message("/pending"))
+        reply = "категория - семинар\nвремя начала 17:30, окончание 21:30"
+        await feed(bot, dispatcher, message=message(reply))
+        assert reviews.corrections == [(reviews.item.id, reviews.item.key, reply)]
+        assert not service.applied
+        assert [x.text for x in sent(session)][-1] == "Исправление принято"
     asyncio.run(scenario())
 
 
@@ -787,18 +812,15 @@ def test_pending_falls_back_to_unresolved_entries_or_reports_empty(section, entr
     asyncio.run(scenario())
 
 
-def test_free_text_meeting_requires_confirmation_after_selecting_saturday():
+def test_free_text_meeting_is_saved_on_the_stated_weekday_without_confirmation():
     async def scenario():
         service, session, _, bot, dispatcher = harness()
-        service.preview = lambda _: Preview(service.revision, "Суббота 17:30–21:30")
         await feed(bot, dispatcher, message=message("встреча в субботу 17:30-21:30"))
-        await feed(bot, dispatcher, callback_query=callback(labeled(session, "2026-12-05")))
-        assert not service.applied
-        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Подтвердить")))
         event, = service.applied
         assert event.title.casefold() == "встреча" and event.category is None
         assert event.times.start.isoformat() == "2026-12-05T17:30:00+03:00"
         assert event.times.end.isoformat() == "2026-12-05T21:30:00+03:00"
+        assert labeled(session, "Отменить изменение")
     asyncio.run(scenario())
 
 

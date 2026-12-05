@@ -175,8 +175,6 @@ def format_summary(
     used = sum(len(line.encode("utf-16-le")) // 2 + 1 for line in lines)
     for i, entry in enumerate(events):
         line = f"• {_time_span(entry.timing.event, day)} — {' '.join(entry.title.split())}"
-        if entry.timing.event != entry.timing.busy:
-            line += f" (занято {_time_span(entry.timing.busy, day)})"
         if not entry.blocking:
             line += " (не блокирует)"
         used += len(line.encode("utf-16-le")) // 2 + 1

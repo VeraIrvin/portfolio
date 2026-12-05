@@ -254,8 +254,8 @@ class MeetingRequests:
                 duration=None, before=0, after=0,
             )).inserted_primary_key[0]
             row = connection.execute(select(Category).where(Category.id == category_id)).one()
-        if not row.blocking or row.before is None or row.after is None:
-            raise MeetingError("unavailable", "Проверьте блокировку и буферы категории meeting.")
+        if not row.blocking:
+            raise MeetingError("unavailable", "Категория meeting должна блокировать время.")
         return row
 
     def decide(

@@ -31,8 +31,9 @@ def recognize_changed_cells(connection, payload, source, catalog):
                                cell.get("ocr"), cell.get("vacation_sticker"))
                 if "text_fingerprint" in cell and "render_fingerprint" in cell else _hash(cell)
                 for cell in payload.get("cells", ())}
-    policy = _hash(["ocr-review-v1", payload.get("recognition_input_version"),
-                    sorted(catalog, key=lambda row: row["key"])])
+    policy = _hash(["event-interval-v2", payload.get("recognition_input_version"),
+                    sorted(({key: value for key, value in item.items() if key not in ("before", "after")}
+                            for item in catalog), key=lambda row: row["key"])])
     changes = []
     for cell in payload.get("cells", ()):
         day = cell["date"]

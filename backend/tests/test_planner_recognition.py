@@ -24,12 +24,12 @@ def cell(*lines):
 
 @pytest.mark.parametrize("text", ["09:00 Class", "Class 9.00", "9am Class", "Class 9:00am",
                                   "9:00 am Class", "Class в 9", "Class в 9:00"])
-def test_catalog_alias_timing_and_buffers(text):
+def test_catalog_alias_timing_ignores_legacy_buffers(text):
     result, = recognize(cell(text), CATALOG)
     assert isinstance(result, Candidate)
     assert result.status == "recognized"
     assert (result.start, result.end) == (datetime(2027, 1, 1, 9), datetime(2027, 1, 1, 9, 45))
-    assert (result.buffer_before_minutes, result.buffer_after_minutes, result.blocking) == (10, 5, True)
+    assert (result.buffer_before_minutes, result.buffer_after_minutes, result.blocking) == (0, 0, True)
 
 
 def test_geometry_fragments_multiline_and_multiple_events():
@@ -97,7 +97,7 @@ def test_separate_raster_does_not_veto_complete_native_entry(text):
     assert result.status == "recognized" and result.reason == "catalog_match"
     assert result.category_key == "lesson" and result.start == datetime(2027, 1, 1, 9)
     assert result.duration_minutes == (90 if "-" in text else 45)
-    assert (result.buffer_before_minutes, result.buffer_after_minutes) == (10, 5)
+    assert (result.buffer_before_minutes, result.buffer_after_minutes) == (0, 0)
 
 
 @pytest.mark.parametrize("sticker", [False, True])
@@ -154,7 +154,7 @@ def test_known_conflicting_sticker_is_not_ignored_as_decoration():
     assert result.status == "pending" and result.reason == "conflicting_evidence"
 
 
-@pytest.mark.parametrize("case", ["graphic_only", "ambiguous", "struck", "missing_duration", "missing_buffer"])
+@pytest.mark.parametrize("case", ["graphic_only", "ambiguous", "struck", "missing_duration"])
 def test_separate_raster_does_not_relax_other_recognition_safeguards(case):
     value = cell(*([] if case == "graphic_only" else ["09:00 Class"]))
     value["graphics"] = [{"kind": "fill-image", "bbox": [160, 80, 190, 110]}]
@@ -165,8 +165,6 @@ def test_separate_raster_does_not_relax_other_recognition_safeguards(case):
         value["spans"][0]["struck"] = True
     elif case == "missing_duration":
         catalog = [dict(CATALOG[0], duration=None)]
-    elif case == "missing_buffer":
-        catalog = [dict(CATALOG[0], before=None)]
     result, = recognize(value, catalog)
     assert result.status == "pending" and result.end is None
 
@@ -219,9 +217,11 @@ def test_owner_category_dataclass_and_no_routine_defaults():
     assert recognize(cell(), [category]) == []
 
 
-def test_missing_travel_buffer_requires_review():
-    catalog = [dict(CATALOG[0], after=None)]
-    assert recognize(cell("09:00 Class"), catalog)[0].reason == "missing_travel_buffer"
+@pytest.mark.parametrize("before,after", [(None, None), (10, 20), (-1, "unused")])
+def test_legacy_travel_settings_do_not_require_review(before, after):
+    result, = recognize(cell("09:00 Class"), [dict(CATALOG[0], before=before, after=after)])
+    assert result.status == "recognized"
+    assert (result.buffer_before_minutes, result.buffer_after_minutes) == (0, 0)
 
 
 @pytest.mark.parametrize("mark", ["hidden", "white", "strike", "cover", "graphic"])

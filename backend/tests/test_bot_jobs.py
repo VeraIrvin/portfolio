@@ -96,7 +96,7 @@ def test_reconfigure_owner_does_not_send_old_jobs_to_a_new_account(tmp_path: Pat
         new.close()
 
 
-def test_summary_reports_actual_and_busy_time_without_echoing_markup_parser() -> None:
+def test_summary_reports_only_actual_time_without_echoing_markup_parser() -> None:
     job = SummaryJob(42, "tomorrow", date(2028, 2, 29), 1)
     event = Span(instant("2028-02-29T23:15"), instant("2028-02-29T23:55"))
     busy = Span(instant("2028-02-29T22:55"), instant("2028-03-01T00:15"))
@@ -105,7 +105,8 @@ def test_summary_reports_actual_and_busy_time_without_echoing_markup_parser() ->
     text = format_summary(job, [entry], work_calendar, instant("2028-02-28T22:00"))
     assert text.startswith("Завтра, ")
     assert "29.02.2028" in text and "2028 год не подтверждён" in text
-    assert "23:15–23:55 — <Синтетика> & пример (занято 22:55–01.03 00:15)" in text
+    assert "23:15–23:55 — <Синтетика> & пример" in text
+    assert "22:55" not in text and "00:15" not in text
     assert "e99" not in text
     caught_up = format_summary(job, [entry], work_calendar, instant("2028-02-29T00:01"))
     assert caught_up.startswith("Сегодня, ")
