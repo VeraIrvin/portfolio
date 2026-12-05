@@ -42,6 +42,26 @@ def test_geometry_fragments_multiline_and_multiple_events():
     assert recognize(value, CATALOG) == results
 
 
+def test_timed_wrapped_note_stays_one_entry_without_absorbing_vacation_or_another_time():
+    results = recognize(cell("19:30", "Evening", "Workshop", "Vacation", "20:45 Class"), CATALOG)
+    timed, vacation, second = results
+    assert timed.reason == "unknown_or_ambiguous_category"
+    assert timed.start == datetime(2027, 1, 1, 19, 30) and timed.end is None
+    assert vacation.status == "vacation"
+    assert second.start == datetime(2027, 1, 1, 20, 45)
+
+
+@pytest.mark.parametrize("offset", [(24, 0), (0, 15)])
+def test_spatially_separate_untimed_note_is_not_absorbed(offset):
+    value = cell("19:30", "Evening", "Workshop")
+    x, y = offset
+    a, b, c, d = value["spans"][2]["bbox"]
+    value["spans"][2]["bbox"] = [a + x, b + y, c + x, d + y]
+    timed, note = recognize(value, CATALOG)
+    assert timed.start == datetime(2027, 1, 1, 19, 30)
+    assert note.reason == "unresolved_native_note"
+
+
 @pytest.mark.parametrize("text,reason", [
     ("Class", "missing_or_ambiguous_time"),
     ("09:00 Unknown", "unknown_or_ambiguous_category"),

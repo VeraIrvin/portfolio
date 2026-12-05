@@ -374,6 +374,31 @@ def test_ocr_duplicate_supersedes_stale_review_but_keeps_changed_time(planner, c
     assert (list_pending(database) == "Нет ожидающих предложений.") is (not expected)
 
 
+@pytest.mark.parametrize("dismissed", [False, True])
+def test_existing_wrapped_note_cleanup_keeps_timed_card_and_its_decision(planner, monkeypatch, dismissed):
+    from app import planner_recognition
+
+    database, engine = planner
+    value = cell()
+    value["spans"] = [
+        {"text": text, "bbox": [10, 20 + i * 15, 110, 30 + i * 15], "visible": True}
+        for i, text in enumerate(("19:30", "Evening", "Workshop"))
+    ]
+    with monkeypatch.context() as legacy:
+        legacy.setattr(planner_recognition, "_wrapped_line", lambda *_: False)
+        assert run(engine, value)["pending"] == 2
+    with engine.connect() as connection:
+        timed, fragment = connection.execute(select(pending).order_by(pending.c.id)).all()
+    if dismissed:
+        resolve_pending(database, timed.id, "dismiss")
+    with engine.begin() as connection:
+        result = reconcile(connection, dict(payload(value), reprocess=True), "planner", "v2")
+        assert (result["pending"], result["new_pending"]) == (int(not dismissed), 0)
+        assert dict(connection.execute(select(pending.c.id, pending.c.state)).tuples().all()) == {
+            timed.id: "dismissed" if dismissed else "pending", fragment.id: "superseded",
+        }
+
+
 def test_sticker_does_not_duplicate_a_cancelled_routine(planner, tmp_path, monkeypatch):
     database, engine = planner
     config = tmp_path / "synthetic-stickers.json"

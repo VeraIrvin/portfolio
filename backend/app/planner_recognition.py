@@ -72,6 +72,7 @@ def _entry_lines(lines, aliases=()):
     index = 0
     while index < len(lines):
         text = lines[index]
+        first = index
         if (_TIMES.fullmatch(text.strip()) and index + 1 < len(lines)
                 and not _TIMES.search(lines[index + 1]) and _normal(lines[index + 1]) not in _VACATION_MARKERS):
             label = index + 1
@@ -88,7 +89,7 @@ def _entry_lines(lines, aliases=()):
               and index + 1 < len(lines) and _TIMES.fullmatch(lines[index + 1].strip())):
             index += 1
             text += " " + lines[index]
-        entries.extend(part.strip() for part in text.split(";") if part.strip())
+        entries.extend((part.strip(), first, index) for part in text.split(";") if part.strip())
         index += 1
     return entries
 
@@ -102,7 +103,7 @@ def sanitize_ocr(lines: list[str]) -> dict:
     lines = [line for line in lines if _normal(line) not in _VACATION_MARKERS]
     if any(_INSTRUCTIONS.search(line) or _SPECIAL.search(line) for line in lines):
         return {"status": "read", "entries": []}
-    for line in _entry_lines(lines):
+    for line, _, _ in _entry_lines(lines):
         times = list(_TIMES.finditer(line))
         if len(times) > 1:
             continue
@@ -198,6 +199,17 @@ def _join_fragments(row):
     return text.strip()
 
 
+_PLAIN_NOTE = re.compile(r"[^\W\d_]+(?:[ '-]+[^\W\d_]+)*")
+
+
+def _wrapped_line(previous, following):
+    a, b = previous[0]["bbox"], following[0]["bbox"]
+    height = min(a[3] - a[1], b[3] - b[1])
+    return (height > 0 and abs(a[0] - b[0]) <= height * .6
+            and abs((a[3] - a[1]) - (b[3] - b[1])) <= height * .25
+            and -.3 * height <= b[1] - a[3] <= .6 * height)
+
+
 def recognize(cell: dict, categories: Iterable) -> list[Candidate]:
     """Preserve native evidence and its safety vetoes; OCR is review-only."""
     catalog = list(categories)
@@ -274,8 +286,31 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
         return [pending("unsupported_instruction")]
     entries = _entry_lines(lines, aliases=labels)
     results = []
-    for position, text in enumerate(entries):
+    consumed = set()
+    for position, (text, _, last) in enumerate(entries):
+        if position in consumed:
+            continue
+        # Anchor identity to the original timed entry so existing decisions survive.
         evidence = _fingerprint([identity, position, text])
+        initial = list(_TIMES.finditer(text))
+        wrapped = False
+        if len(initial) == 1 and ";" not in lines[last]:
+            clock = initial[0]
+            label = _normal(text[:clock.start()] + " " + text[clock.end():])
+            if label and label not in labels and not (_INSTRUCTIONS.search(label) or _SPECIAL.search(label)):
+                for next_position in range(position + 1, len(entries)):
+                    fragment, begin, end_line = entries[next_position]
+                    if (begin != last + 1 or begin != end_line or ";" in lines[begin]
+                            or not _PLAIN_NOTE.fullmatch(fragment) or _normal(fragment) in labels
+                            or _INSTRUCTIONS.search(fragment) or _SPECIAL.search(fragment)
+                            or not _wrapped_line(rows[last], rows[begin])):
+                        break
+                    text += " " + fragment
+                    consumed.add(next_position)
+                    last = end_line
+                    wrapped = True
+                    if _normal(text[:clock.start()] + " " + text[clock.end():]) in labels:
+                        break
         if _INSTRUCTIONS.search(text):
             results.append(pending("unsupported_instruction", evidence))
             continue
@@ -296,7 +331,7 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
             if len(matching) == 1:
                 results.append(pending("missing_or_ambiguous_time", evidence, category_key=_get(matching[0], "key")))
                 continue
-            if re.fullmatch(r"[^\W\d_]+(?:[ '-]+[^\W\d_]+)*", text, re.UNICODE):
+            if _PLAIN_NOTE.fullmatch(text):
                 results.append(pending("unresolved_native_note", evidence))
                 continue
         if len(times) != 1:
@@ -328,7 +363,7 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
         if duration <= 0 or end.date() != start.date():
             results.append(pending("unsupported_timing", evidence))
             continue
-        needs_review = review_only and not harmless_rasters
+        needs_review = wrapped or (review_only and not harmless_rasters)
         results.append(Candidate(status="pending" if needs_review else "recognized", category_key=_get(category, "key"),
                                  start=start, end=end, duration_minutes=duration,
                                  duration_source="pdf" if match["end"] else "category",
