@@ -68,12 +68,15 @@ class MissingReviewTime(OwnerError):
         self.title, self.day, self.start, self.end = title, day, start, end
 
     def complete(self, reply: str) -> str | None:
-        match = re.fullmatch(r'(?:в\s+)?([01]?[0-9]|2[0-3])(?::([0-5][0-9]))?[.!]?', reply.strip(), re.I)
+        match = _REVIEW_CLOCK.fullmatch(reply.strip())
         if match is None:
             return None
         clock = time(int(match[1]), int(match[2] or 0))
         value = f'{self.title} {self.day} {self.start or clock:%H:%M}–{self.end or clock:%H:%M}'
         return value
+
+
+_REVIEW_CLOCK = re.compile(r'(?:в\s+)?([01]?[0-9]|2[0-3])(?::([0-5][0-9]))?[.!]?', re.I)
 
 
 _END_ONLY = re.compile(
@@ -107,7 +110,7 @@ def labeled_review_text(text: str) -> str | None:
     title, details = _review_parts(text)
     if match := _LABELED_REVIEW.fullmatch(details):
         return f"{title or match['title'] or ''} {match['start']}–{match['end']}".strip()
-    if _END_ONLY.fullmatch(details):
+    if _END_ONLY.fullmatch(details) or _REVIEW_CLOCK.fullmatch(details):
         return text
     return None
 
@@ -337,6 +340,14 @@ class PlannerReviews:
             title = card.title or ends['title'] or ''
             start_clock = card.start.timetz().replace(tzinfo=None) if card.start else None
             end_clock = time(int(ends['hour']), int(ends['minute'] or 0))
+        elif clock := _REVIEW_CLOCK.fullmatch(text):
+            if card.start is None:
+                raise OwnerError('Укажите время начала и окончания.')
+            if card.end is not None:
+                raise OwnerError('Это новое время начала или окончания?')
+            title = card.title or ''
+            start_clock = card.start.timetz().replace(tzinfo=None)
+            end_clock = time(int(clock[1]), int(clock[2] or 0))
         elif move := re.fullmatch(r'перенеси(?:те)? (?:на|в) ([01]?[0-9]|2[0-3]):([0-5][0-9])', text.strip(), re.I):
             title = card.title or ''
             start_clock = time(int(move[1]), int(move[2]))

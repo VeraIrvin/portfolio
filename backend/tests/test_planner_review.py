@@ -446,6 +446,27 @@ def test_end_only_preserves_known_start_and_does_not_require_travel(review):
         assert event.event_end == event.busy_end == datetime(2098, 6, 11, 18, 30)
 
 
+@pytest.mark.parametrize('reply', ['17:00', '17', 'в 17:00'])
+def test_single_clock_saves_missing_end_without_asking_for_start(review, reply):
+    service, engine = review
+    row = queue(engine, start='2098-06-11T16:00:00+03:00')
+    service.apply_correction(row.id, row.key, reply)
+    with engine.connect() as connection:
+        event = connection.execute(select(events)).one()
+        assert event.event_start == datetime(2098, 6, 11, 13)
+        assert event.event_end == datetime(2098, 6, 11, 14)
+
+
+def test_single_clock_before_known_start_does_not_save(review):
+    service, engine = review
+    row = queue(engine, start='2098-06-11T16:00:00+03:00')
+    with pytest.raises(OwnerError, match='позже начала'):
+        service.apply_correction(row.id, row.key, '15:00')
+    with engine.connect() as connection:
+        assert connection.scalar(select(pending.c.state)) == 'pending'
+        assert connection.execute(select(events.c.id)).first() is None
+
+
 def test_end_only_without_start_keeps_the_end_for_a_short_answer(review):
     service, engine = review
     row = queue(engine)

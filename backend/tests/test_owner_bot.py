@@ -725,13 +725,16 @@ def test_end_only_reply_asks_for_missing_start_once_and_clears_used_buttons():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("reply", ["начало 17:30, окончание 21:30", "17:30–21:30",
+@pytest.mark.parametrize("reply", ["начало 17:30, окончание 21:30", "17:30–21:30", "17:00",
                                   "закончится в 16\nкатегория - семинар", "закончится в 16"])
-def test_time_reply_directly_after_pending_applies_without_category(reply):
+@pytest.mark.parametrize("clarify", [False, True])
+def test_time_reply_applies_to_the_shown_card_without_category(reply, clarify):
     async def scenario():
         reviews = Reviews()
         service, session, _, bot, dispatcher = harness(planner_reviews=reviews)
         await feed(bot, dispatcher, message=message("/pending"))
+        if clarify:
+            await feed(bot, dispatcher, callback_query=callback(labeled(session, "Уточнить")))
         await feed(bot, dispatcher, message=message(reply))
         assert reviews.corrections == [(reviews.item.id, reviews.item.key, reply)]
         assert not service.applied
