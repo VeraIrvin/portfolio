@@ -28,7 +28,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.calendar_domain import MOSCOW, Span, local_at
 from app.meeting_requests import MeetingError
 from app.owner_service import TELEGRAM_EVENT_CATEGORIES
-from app.owner_text import HELP, TIME_INTERVAL_PATTERN, Parsed, event_text, pages, parse
+from app.owner_text import (
+    HELP,
+    TIME_INTERVAL_PATTERN,
+    EventText,
+    Parsed,
+    event_text,
+    pages,
+    parse,
+)
 from app.owner_types import AddEvent, AddEvents, OwnerError
 from app.planner_review import (
     MissingReviewTime,
@@ -149,6 +157,7 @@ def build_dispatcher(
     editing: _ReviewEdit | None = None
     offered: _ReviewEdit | None = None
     counter: _CounterDraft | None = None
+    event_draft: tuple[float, EventText] | None = None
 
     def button(label: str, kind: str, value: Any) -> InlineKeyboardButton:
         now = monotonic()
@@ -429,6 +438,11 @@ def build_dispatcher(
             await receipt(message, result, choose_category=addition)
 
     async def parsed(message: Message, value: Parsed):
+        nonlocal event_draft
+        if value.event_draft is not None:
+            event_draft = (monotonic() + 300, value.event_draft)
+        else:
+            event_draft = None
         if value.query is not None:
             await query(message, value.query)
         elif value.question is not None:
@@ -437,13 +451,14 @@ def build_dispatcher(
             await action(message, value.action)
 
     async def text(message: Message, value: str):
-        nonlocal editing, offered, counter
+        nonlocal editing, offered, counter, event_draft
         value = value.strip()
         intent = value.casefold().rstrip(".!")
         decision = "approve" if intent in {"подтверждаю", "всё верно", "все верно"} else (
             "delete" if intent in {"удали событие", "удалить событие", "отмени событие"} else None)
         if value.startswith("/"):
             editing = offered = counter = None
+            event_draft = None
         elif editing is None and offered is not None and offered.expires > monotonic():
             reply = message.reply_to_message
             if (decision is not None or labeled_review_text(value) is not None
@@ -520,7 +535,8 @@ def build_dispatcher(
             for _ in range(2):
                 last = (last.replace(day=28) + timedelta(days=4)).replace(day=1)
             entries = await asyncio.to_thread(service.snapshot, Span(current.start, last))
-        await parsed(message, parse(value, now=clock(), categories=tuple(categories), entries=tuple(entries)))
+        draft = event_draft[1] if event_draft is not None and event_draft[0] > monotonic() else None
+        await parsed(message, parse(value, now=clock(), categories=tuple(categories), entries=tuple(entries), event_draft=draft))
 
     @dispatcher.message()
     async def handle_message(message: Message):
@@ -542,7 +558,7 @@ def build_dispatcher(
 
     @dispatcher.callback_query()
     async def handle_callback(callback: CallbackQuery):
-        nonlocal editing, offered, counter
+        nonlocal editing, offered, counter, event_draft
         # Authentication is already done at the Update middleware, never by payload.
         await callback.answer()
         message = callback.message
@@ -551,6 +567,7 @@ def build_dispatcher(
         payload = callback.data or ""
         if payload.startswith("menu:"):
             editing = offered = counter = None
+            event_draft = None
             command = payload[5:]
             if command == "add":
                 await send(message, "Напишите событие обычным текстом: например, «встреча в субботу 17:30–21:30».")
@@ -584,7 +601,7 @@ def build_dispatcher(
                     await review_card(message, card)
                 elif card.can_edit or card.action:
                     editing = _ReviewEdit(monotonic() + 300, card.id, card.key, message)
-                    counter = None
+                    counter = event_draft = None
                     hint = (" Если всё верно, напишите «подтверждаю»." if card.action == "approve" else
                             " Для отмены события напишите «удали событие»." if card.action == "delete" else "")
                     await send(message, "Напишите уточнение своими словами." + hint, protect=True)
@@ -630,7 +647,7 @@ def build_dispatcher(
                     button("Не применять", "dismiss", None),
                 ])
             elif value.kind == "request-counter" and meeting_requests is not None:
-                editing = offered = None
+                editing = offered = event_draft = None
                 counter = _CounterDraft(monotonic() + 300, *value.value)
                 await send(message, "Напишите другое время, например: «в пятницу с 16:00 до 17:00».")
             elif value.kind == "request-decide" and meeting_requests is not None:

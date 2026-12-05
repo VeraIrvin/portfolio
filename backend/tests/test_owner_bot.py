@@ -271,6 +271,44 @@ def test_add_saves_spoken_hours_without_asking_again():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("messages", "expected"), [
+    (["Синтетическая встреча в 16-19", "12 декабря"], ["Укажите дату или день недели."]),
+    (["Синтетическая встреча 12 декабря", "с 16 до 19 часов"], ["Укажите время начала и окончания."]),
+    (["12 декабря", "16–19", "Синтетическая встреча"],
+     ["Укажите название события и время начала и окончания.", "Укажите название события."]),
+])
+def test_add_keeps_draft_fields_across_messages(messages, expected):
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("/add"))
+        for value in messages:
+            await feed(bot, dispatcher, message=message(value))
+        event, = service.applied
+        assert event.title == "Синтетическая встреча"
+        assert event.times.start.isoformat() == "2026-12-12T16:00:00+03:00"
+        assert event.times.end.isoformat() == "2026-12-12T19:00:00+03:00"
+        assert [response.text for response in sent(session)[1:-1]] == expected
+        assert labeled(session, "Выбрать категорию")
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reset", ["menu", "expired"])
+def test_add_draft_does_not_apply_after_reset(monkeypatch, reset):
+    async def scenario():
+        timer = [1000]
+        monkeypatch.setattr("app.owner_bot.monotonic", lambda: timer[0])
+        service, session, _, bot, dispatcher = harness()
+        await feed(bot, dispatcher, message=message("Синтетическая встреча в 16-19"))
+        if reset == "menu":
+            await feed(bot, dispatcher, message=message("/menu"))
+        else:
+            timer[0] += 301
+        await feed(bot, dispatcher, message=message("12 декабря"))
+        assert not service.applied
+        assert "название события" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
 def test_add_offers_optional_category_menu_in_requested_order_and_keeps_undo():
     async def scenario():
         service, session, _, bot, dispatcher = harness()

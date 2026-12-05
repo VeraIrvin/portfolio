@@ -50,7 +50,7 @@ new — только новые события; future — также сущес
 MONTHS = {name: n for n, name in enumerate(("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"), 1)}
 WEEKDAYS = {"понедельник": 0, "вторник": 1, "среду": 2, "четверг": 3, "пятницу": 4, "субботу": 5, "воскресенье": 6}
 _INTERVAL_CLOCK = r"\d{1,2}(?::\d{2})?(?:\s+(?:утра|дня|вечера|ночи|час(?:а|ов)?)(?!\w))*"
-TIME_INTERVAL_PATTERN = rf"(?<![\d:])(?:с\s*)?({_INTERVAL_CLOCK})\s*(?:[-–—]|до|по)\s*({_INTERVAL_CLOCK})(?![\d:])"
+TIME_INTERVAL_PATTERN = rf"(?<![\d:])(?:с\s*|в\s+)?({_INTERVAL_CLOCK})\s*(?:[-–—]|до|по)\s*({_INTERVAL_CLOCK})(?![\d:])"
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +60,7 @@ class Parsed:
     choices: tuple[tuple[str, str], ...] = ()
     query: tuple[str, ...] | None = None
     new_rule: CategoryDraft | None = None
+    event_draft: EventText | None = None
 
 
 def pages(text: str, size: int = 3500) -> list[str]:
@@ -240,16 +241,18 @@ def _separate_slots(text: str, today: date, categories: tuple[OwnerCategory, ...
     return AddEvents(tuple(events))
 
 
-def parse(text: str, *, now: datetime, categories: tuple[OwnerCategory, ...] = (), entries: tuple[OwnerEntry, ...] = ()) -> Parsed:
+def parse(text: str, *, now: datetime, categories: tuple[OwnerCategory, ...] = (),
+          entries: tuple[OwnerEntry, ...] = (), event_draft: EventText | None = None) -> Parsed:
     try:
-        return _parse(text.strip(), now.astimezone(MOSCOW), categories, entries)
+        return _parse(text.strip(), now.astimezone(MOSCOW), categories, entries, event_draft)
     except (ValueError, IndexError) as exc:
         if isinstance(exc, OwnerError):
             raise
         raise OwnerError("Не удалось разобрать формат. Укажите полную дату YYYY-MM-DD и время HH:MM; /help — примеры.") from None
 
 
-def _parse(text: str, now: datetime, categories: tuple[OwnerCategory, ...], entries: tuple[OwnerEntry, ...]) -> Parsed:
+def _parse(text: str, now: datetime, categories: tuple[OwnerCategory, ...], entries: tuple[OwnerEntry, ...],
+           event_draft: EventText | None = None) -> Parsed:
     args = shlex.split(text)
     if not args:
         return Parsed(question="Пришлите текст или /help.")
@@ -396,17 +399,29 @@ def _parse(text: str, now: datetime, categories: tuple[OwnerCategory, ...], entr
         return Parsed(action=batch)
 
     fields = event_text(text, reference=today)
-    if fields.start is not None:
-        if not fields.title:
-            return Parsed(question="Как назвать событие?")
-        if fields.day is None and fields.weekday is None:
-            return Parsed(question="На какую дату? Укажите дату или день недели.")
-        events = _named_events(fields, fields.title, today, categories)
-        return Parsed(action=events[0] if len(events) == 1 else AddEvents(events))
-    if fields.day is not None or fields.weekday is not None:
-        return Parsed(question=("Укажите время начала и окончания, например 09:00–10:00."
-                                if fields.title else "Укажите название и время начала и окончания."))
-    return Parsed(question="Нужны название, дата и время начала и окончания. Например: «Семинар 14 декабря 10:00–19:00».")
+    if event_draft is not None:
+        has_date = fields.day is not None or fields.weekday is not None
+        title = fields.title if has_date or fields.start is not None else event_draft.title
+        fields = EventText(
+            title or fields.title or event_draft.title,
+            fields.day if has_date else event_draft.day,
+            fields.weekday if has_date else event_draft.weekday,
+            fields.start if fields.start is not None else event_draft.start,
+            fields.end if fields.end is not None else event_draft.end,
+            fields.days if has_date else event_draft.days,
+        )
+    missing = []
+    if not fields.title:
+        missing.append("название события")
+    if fields.day is None and fields.weekday is None:
+        missing.append("дату или день недели")
+    if fields.start is None:
+        missing.append("время начала и окончания")
+    if missing:
+        return Parsed(question=f"Укажите {', '.join(missing[:-1]) + ' и ' if len(missing) > 1 else ''}{missing[-1]}.",
+                      event_draft=fields)
+    events = _named_events(fields, fields.title, today, categories)
+    return Parsed(action=events[0] if len(events) == 1 else AddEvents(events))
 
 
 def _entry_choices(entries: list[OwnerEntry], question: str, command) -> Parsed:
