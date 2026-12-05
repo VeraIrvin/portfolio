@@ -73,7 +73,7 @@ def _entry_lines(lines, aliases=()):
     while index < len(lines):
         text = lines[index]
         first = index
-        if (_TIMES.fullmatch(text.strip()) and index + 1 < len(lines)
+        if (_TIMES.fullmatch(text.strip()) and index + 1 < len(lines) and lines[index + 1]
                 and not _TIMES.search(lines[index + 1]) and _normal(lines[index + 1]) not in _VACATION_MARKERS):
             label = index + 1
             wrapped = label + 1
@@ -85,7 +85,7 @@ def _entry_lines(lines, aliases=()):
             else:
                 text += " " + lines[label]
                 index = label
-        elif (_normal(text) not in _VACATION_MARKERS and not _TIMES.search(text)
+        elif (text and _normal(text) not in _VACATION_MARKERS and not _TIMES.search(text)
               and index + 1 < len(lines) and _TIMES.fullmatch(lines[index + 1].strip())):
             index += 1
             text += " " + lines[index]
@@ -259,14 +259,16 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
     graphics = cell.get("graphics", [])
     if not rows and not graphics:
         return []
-    if any(s.get("visible") is not True or s.get("struck", False)
-           for row in rows for s in row):
+    lines = [_join_fragments(row) if all(s.get("visible") is True and not s.get("struck", False)
+                                         for s in row) else "" for row in rows]
+    unsafe = "" in lines
+    if unsafe and not any(lines):
         return [pending("unsafe_text")]
     # Unknown raster marks may be ignored only when spatially separate from all
     # native text. Never interpret their contents or relax vector/annotation risk.
     # Keep review entry grouping/evidence stable for previously dismissed reviews.
-    review_only = False
-    harmless_rasters = bool(graphics)
+    review_only = unsafe
+    harmless_rasters = bool(graphics) and not unsafe
     sticker_categories = []
     for graphic in graphics:
         matches = [category for category in catalog
@@ -287,7 +289,6 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
             if (matches or graphic.get("kind") != "fill-image" or box is None
                     or overlaps_text):
                 harmless_rasters = False
-    lines = [_join_fragments(row) for row in rows]
     if review_only and any(_INSTRUCTIONS.search(line) for line in lines):
         return [pending("unsupported_instruction")]
     entries = _entry_lines(lines, aliases=labels)
@@ -322,7 +323,8 @@ def _recognize_native(cell: dict, catalog: list) -> list[Candidate]:
             results.append(pending("unsupported_instruction", evidence))
             continue
         if _normal(text) in _VACATION_MARKERS:
-            results.append(Candidate(status="vacation", reason="vacation_marker", evidence_fingerprint=evidence))
+            results.append(pending("unsafe_text", evidence) if unsafe else
+                           Candidate(status="vacation", reason="vacation_marker", evidence_fingerprint=evidence))
             continue
         if _SPECIAL.search(text):
             results.append(pending("travel_or_vacation", evidence))

@@ -88,6 +88,23 @@ def test_unsafe_text_never_recognized(changes):
     assert recognize(value, CATALOG)[0].reason == "unsafe_text"
 
 
+def test_covered_label_does_not_hide_visible_clock_or_join_unrelated_note():
+    value = cell("13:00", "Covered label", "Separate note")
+    value["spans"][1]["visible"] = False
+    clock, note = recognize(value, CATALOG)
+    assert clock.status == "pending" and clock.start == datetime(2027, 1, 1, 13)
+    assert clock.category_key is clock.end is None
+    assert note.reason == "unresolved_native_note" and note.start is None
+
+
+def test_uncertain_sibling_never_promotes_visible_appt_automatically():
+    value = cell("13:00 Class", "Covered label")
+    value["spans"][1]["visible"] = False
+    result, = recognize(value, CATALOG)
+    assert result.status == "pending" and result.reason == "native_review_complete"
+    assert result.start == datetime(2027, 1, 1, 13)
+
+
 def test_legacy_evidence_and_unreadable_graphics_stay_non_approvable():
     value = cell("09:00 Class")
     del value["spans"][0]["visible"]
