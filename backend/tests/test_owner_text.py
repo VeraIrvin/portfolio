@@ -208,7 +208,7 @@ def test_natural_conflicting_explicit_date_and_weekday_is_not_applied():
 def test_natural_date_and_title_request_only_missing_time():
     value = parsed("Синтетический семинар в субботу")
     assert value.action is None
-    assert value.question == "Укажите время начала и окончания, например 09:00–10:00."
+    assert value.question == "Укажите время начала и окончания."
 
 
 @pytest.mark.parametrize("dates", [
