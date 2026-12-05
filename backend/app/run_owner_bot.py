@@ -43,7 +43,7 @@ from app.owner_service import OwnerService
 from app.owner_types import OwnerError
 from app.planner_preview import review_preview
 from app.planner_review import PlannerReviews
-from app.sync_notices import SyncNotices
+from app.sync_notices import SyncNotices, activate_review, release_review
 from app.work_calendar import WorkCalendar, load_work_calendar
 
 logger = logging.getLogger(__name__)
@@ -153,7 +153,9 @@ async def sync_notice_loop(bot: Bot, queue: SyncNotices, reviews: PlannerReviews
                     summary = notice.key.startswith(("sync-accepted:", "sync-horizon:"))
                     batch = re.fullmatch(r"planner-review:([1-9][0-9]{0,18}):([1-9][0-9]{0,18})", notice.key)
                     if batch:
-                        card = await asyncio.to_thread(reviews.notification, int(batch[1]), int(batch[2]),
+                        first = notice.review_item or int(batch[1])
+                        last = notice.review_item or int(batch[2])
+                        card = await asyncio.to_thread(reviews.notification, first, last,
                                                        now=utc_now()) if reviews else None
                         if card is not None:
                             text, keyboard = review_notification(card)
@@ -206,6 +208,8 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
             sync_status=lambda: sync_status(settings.database),
             sync_reprocess=lambda: request_reprocess(settings.database),
             planner_reviews=reviews,
+            defer_review=lambda item: release_review(settings.database, item),
+            activate_review=lambda item: activate_review(settings.database, item),
             review_preview=lambda item, key: review_preview(settings.database, item, key),
             meeting_requests=MeetingRequests(
                 owner.engine, owner.work_calendar, min_minutes=settings.meeting_min_minutes,

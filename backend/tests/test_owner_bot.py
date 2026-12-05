@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage, SendPhoto
 from aiogram.types import Update
 
 from app.calendar_domain import free_spans
@@ -658,8 +658,8 @@ def test_review_correction_previews_canonical_facts_before_single_use_confirmati
         service, session, _, bot, dispatcher = harness(planner_reviews=reviews)
         await feed(bot, dispatcher, message=message("/pending"))
         await feed(bot, dispatcher, callback_query=callback(labeled(session, "Уточнить / Исправить")))
-        assert "одним приватным сообщением" in sent(session)[-1].text
-        proposal = "синтетический псевдоним | 13:00 | 13:45"
+        assert "обычным текстом" in sent(session)[-1].text
+        proposal = "Встреча в субботу 17:30-21:30"
         await feed(bot, dispatcher, message=message(proposal, sender=OWNER + 1))
         await feed(bot, dispatcher, message=message(proposal))
         preview = sent(session)[-1].text
@@ -672,6 +672,26 @@ def test_review_correction_previews_canonical_facts_before_single_use_confirmati
         await feed(bot, dispatcher, callback_query=callback(confirm))
         await feed(bot, dispatcher, callback_query=callback(confirm))
         assert reviews.corrections == [(reviews.item.id, reviews.item.key, proposal, "synthetic-proposal-token")]
+    asyncio.run(scenario())
+
+
+def test_review_retries_free_text_when_detail_is_missing():
+    class NeedsTime(Reviews):
+        def prepare_correction(self, item, key, text):
+            if text == "Встреча в субботу":
+                raise OwnerError("Во сколько встреча?")
+            return super().prepare_correction(item, key, text)
+
+    async def scenario():
+        reviews = NeedsTime()
+        service, session, _, bot, dispatcher = harness(planner_reviews=reviews)
+        await feed(bot, dispatcher, message=message("/pending"))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Уточнить / Исправить")))
+        await feed(bot, dispatcher, message=message("Встреча в субботу"))
+        assert "Во сколько" in sent(session)[-1].text
+        await feed(bot, dispatcher, message=message("Встреча в субботу 17:30–21:30"))
+        assert labeled(session, "Подтвердить исправление")
+        assert not service.calls and not reviews.corrections
     asyncio.run(scenario())
 
 
@@ -889,11 +909,49 @@ def test_clarify_notification_opens_editable_card_and_next_preserves_position():
     asyncio.run(scenario())
 
 
+def test_review_navigation_and_defer_replace_the_bot_message():
+    async def scenario():
+        reviews, active, released = Reviews(), [], []
+        _, session, _, bot, dispatcher = harness(
+            planner_reviews=reviews, activate_review=active.append, defer_review=released.append)
+        _, keyboard = review_notification(reviews.item)
+        keys = {item.text: item.callback_data for row in keyboard.inline_keyboard for item in row}
+
+        async def click(label):
+            query = callback(keys[label])
+            query["message"]["from"] = {"id": bot.id, "first_name": "Synthetic", "is_bot": True}
+            await feed(bot, dispatcher, callback_query=query)
+
+        await click("Следующая")
+        await click("Отложить")
+        edits = [request for request in session.calls if isinstance(request, EditMessageText)]
+        assert len(edits) == 2 and edits[0].message_id == edits[1].message_id == 1
+        assert "Оставлено на проверке" in edits[1].text
+        assert active == released == [reviews.item.id]
+        assert not sent(session) and not reviews.decisions
+    asyncio.run(scenario())
+
+
+def test_free_text_meeting_requires_confirmation_after_selecting_saturday():
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        service.preview = lambda _: Preview(service.revision, "Суббота 17:30–21:30")
+        await feed(bot, dispatcher, message=message("встреча в субботу 17:30-21:30"))
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "2026-12-05")))
+        assert not service.applied
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Подтвердить")))
+        event, = service.applied
+        assert event.title.casefold() == "встреча" and event.category is None
+        assert event.times.start.isoformat() == "2026-12-05T17:30:00+03:00"
+        assert event.times.end.isoformat() == "2026-12-05T21:30:00+03:00"
+    asyncio.run(scenario())
+
+
 def test_native_add_command_and_persistent_menu_help_need_no_calendar_preload():
     async def scenario():
         service, session, _, bot, dispatcher = harness()
         await feed(bot, dispatcher, message=message("/add"))
-        assert '/add "Название"' in sent(session)[-1].text
+        assert "обычным текстом" in sent(session)[-1].text
         assert service.calls == []
         await feed(bot, dispatcher, message=message("/menu"))
         more = labeled(session, "Синхронизация и помощь")

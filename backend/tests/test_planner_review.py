@@ -292,3 +292,102 @@ def test_owner_tombstone_cannot_be_bypassed_by_correction(review):
     next_row = queue(engine, day='2098-06-12')
     with pytest.raises(OwnerError):
         service.prepare_correction(next_row.id, next_row.key, text)
+
+
+def test_natural_unknown_title_nearest_card_weekday_and_confirmation(review):
+    service, engine = review
+    row = queue(engine, day='2098-06-15', reason='unresolved_native_note')
+    text = 'встреча в субботу 17:30-21:30'
+    preview = service.prepare_correction(row.id, row.key, text)
+    assert preview.title == 'встреча'
+    assert preview.start == datetime(2098, 6, 14, 17, 30, tzinfo=MOSCOW)
+    assert preview.end == datetime(2098, 6, 14, 21, 30, tzinfo=MOSCOW)
+    assert (preview.before, preview.after) == (0, 0)
+    with engine.connect() as connection:
+        assert connection.execute(select(events)).first() is None
+        assert set(connection.scalars(select(Category.name))) == {'Synthetic', 'Other'}
+    service.apply_correction(row.id, row.key, text, preview.token)
+    with engine.connect() as connection:
+        event = connection.execute(select(events)).one()
+        assert event.title == 'встреча'
+        assert event.event_start == datetime(2098, 6, 14, 14, 30)
+        assert 'встреча' not in set(connection.scalars(select(Category.name)))
+
+
+def test_natural_correction_inherits_only_missing_trusted_card_fields(review):
+    service, engine = review
+    row = ready(engine)
+    preview = service.prepare_correction(row.id, row.key, '17:30–21:30')
+    assert preview.title == 'Synthetic'
+    assert preview.start == datetime(2098, 6, 11, 17, 30, tzinfo=MOSCOW)
+    assert (preview.before, preview.after) == (10, 15)
+    title_only = service.prepare_correction(row.id, row.key, 'sample')
+    assert title_only.start == datetime(2098, 6, 11, 9, tzinfo=MOSCOW)
+    assert title_only.end == datetime(2098, 6, 11, 10, tzinfo=MOSCOW)
+
+
+def test_natural_move_keeps_duration_and_buffers_in_the_card(review):
+    service, engine = review
+    row = ready(engine)
+    text = 'перенеси на 18:00'
+    preview = service.prepare_correction(row.id, row.key, text)
+    assert preview.start == datetime(2098, 6, 11, 18, tzinfo=MOSCOW)
+    assert preview.end == datetime(2098, 6, 11, 19, tzinfo=MOSCOW)
+    assert (preview.before, preview.after) == (10, 15)
+    service.apply_correction(row.id, row.key, text, preview.token)
+    with engine.connect() as connection:
+        assert connection.scalar(select(events.c.event_end)) == datetime(2098, 6, 11, 16)
+
+
+def test_natural_explicit_date_and_token_bind_same_interpretation(review):
+    service, engine = review
+    row = queue(engine)
+    text = 'Synthetic 2098-06-20 09:00-10:00'
+    preview = service.prepare_correction(row.id, row.key, text)
+    assert preview.start == datetime(2098, 6, 20, 9, tzinfo=MOSCOW)
+    with pytest.raises(OwnerError):
+        service.apply_correction(row.id, row.key, text.replace('20', '21', 1), preview.token)
+    service.apply_correction(row.id, row.key, text, preview.token)
+    with engine.connect() as connection:
+        assert connection.execute(select(events.c.event_start)).scalar_one() == datetime(2098, 6, 20, 6)
+
+
+@pytest.mark.parametrize('text', [
+    'Synthetic 2098-06-11 в понедельник 09:00-10:00',
+    'Synthetic 09:00',
+    'Synthetic 09:60-10:00',
+])
+def test_natural_invalid_dates_and_partial_clocks_never_publish(review, text):
+    service, engine = review
+    row = ready(engine)
+    with pytest.raises(OwnerError):
+        service.prepare_correction(row.id, row.key, text)
+    with engine.connect() as connection:
+        assert connection.execute(select(events)).first() is None
+
+
+def test_natural_missing_buffer_reply_preserves_card_category_and_time(review):
+    service, engine = review
+    row = ready(engine)
+    with engine.begin() as connection:
+        connection.execute(update(Category).where(Category.slug == 'sample').values(before=None, after=None))
+        proposal = json.loads(row.proposal)
+        proposal.update(before=None, after=None)
+        connection.execute(update(pending).where(pending.c.id == row.id).values(proposal=json.dumps(proposal)))
+    with pytest.raises(OwnerError, match='дороги'):
+        service.prepare_correction(row.id, row.key, 'sample')
+    preview = service.prepare_correction(row.id, row.key, 'дорога 5/7')
+    assert preview.title == 'Synthetic'
+    assert (preview.before, preview.after) == (5, 7)
+    assert preview.start == datetime(2098, 6, 11, 9, tzinfo=MOSCOW)
+
+
+def test_neutral_correction_cannot_bypass_existing_owner_event(review):
+    service, engine = review
+    row = queue(engine)
+    text = 'Синтетический семинар 09:00-10:00'
+    preview = service.prepare_correction(row.id, row.key, text)
+    service.apply_correction(row.id, row.key, text, preview.token)
+    next_row = queue(engine, reason='missing_time')
+    with pytest.raises(OwnerError, match='ручное изменение'):
+        service.prepare_correction(next_row.id, next_row.key, 'Синтетический семинар 11:00-12:00')

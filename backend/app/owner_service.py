@@ -111,6 +111,25 @@ def _normalize(value: str) -> str:
     return " ".join(value.casefold().split())
 
 
+def ensure_default_category(connection, *, trip=False):
+    key, name = ("owner-trip", "Поездка") if trip else ("owner-event", "Событие")
+    existing = connection.execute(select(Category).where(Category.slug == key)).one_or_none()
+    if existing is not None:
+        return existing
+    names = {key, _normalize(name)}
+    if (connection.scalar(select(aliases.c.alias).where(aliases.c.alias.in_(names)).limit(1)) is not None
+            or any({_normalize(row.slug), _normalize(row.name)} & names
+                   for row in connection.execute(select(Category.slug, Category.name)))):
+        raise OwnerError("Имя стандартной категории уже используется. Выберите категорию события.")
+    draft = CategoryDraft(key, name)
+    category_id = connection.execute(insert(Category).values(
+        slug=key, name=name, public_color=draft.color,
+        blocking=draft.blocking, duration=draft.duration, before=draft.before, after=draft.after,
+    )).inserted_primary_key[0]
+    connection.execute(insert(aliases), [dict(alias=alias, category_id=category_id) for alias in sorted(names)])
+    return connection.execute(select(Category).where(Category.id == category_id)).one()
+
+
 def _spec(row) -> CategorySpec:
     return CategorySpec(row.public_color, row.blocking, row.duration, row.before, row.after)
 
@@ -351,14 +370,6 @@ class OwnerService:
         except (ValueError, OverflowError) as error:
             raise OwnerError("Уточните длительность, время начала/окончания и дорогу до/после события.") from error
 
-    def _default_category(self, connection, *, trip: bool = False):
-        key = "owner-trip" if trip else "owner-event"
-        existing = connection.execute(select(Category).where(Category.slug == key)).one_or_none()
-        if existing:
-            return existing
-        return self._save_category(connection, CategoryDraft(
-            key, "Поездка" if trip else "Событие", before=0, after=0,
-        ))
 
     def _target(self, connection, ref: str):
         if re.fullmatch(r"[et][1-9][0-9]*", ref):
@@ -431,7 +442,7 @@ class OwnerService:
                 category = self._save_category(connection, action.remember)
             else:
                 category = (self._category(connection, action.category) if action.category
-                            else self._default_category(connection))
+                            else ensure_default_category(connection))
             timing = self._timing(_spec(category), action.times)
             event_id = connection.execute(insert(events).values(
                 category_id=category.id, title=action.title.strip(), cancelled=False,
@@ -542,7 +553,7 @@ class OwnerService:
                 category = self._category(connection, action.category) if action.category else old_category
             else:
                 category = (self._category(connection, action.category) if action.category
-                            else self._default_category(connection, trip=True))
+                            else ensure_default_category(connection, trip=True))
             if not category.blocking:
                 raise OwnerError("Категория поездки должна блокировать время.")
             period = Span(action.away.start - TRIP_BUFFER, action.away.end + TRIP_BUFFER)

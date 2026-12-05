@@ -13,6 +13,7 @@ from sqlalchemy import select
 from app.calendar_domain import MOSCOW
 from app.calendar_store import events, routines, stored
 from app.db import create_db_engine
+from app.owner_text import event_text
 from app.owner_types import OwnerError
 from app.planner_reconcile import (
     _catalog,
@@ -264,37 +265,96 @@ class PlannerReviews:
         card = _card(connection, row, categories, catalog)
         if not card.can_edit:
             raise OwnerError('Это предложение нельзя исправить как новое событие.')
+        original = json.loads(row.proposal)
+        day = date.fromisoformat(card.date)
         parts = [part.strip() for part in text.split('|')] if isinstance(text, str) else []
-        if len(parts) not in (3, 5):
-            raise OwnerError('Используйте: категория | 09:00 | 10:00 | до | после.')
-        label = ' '.join(parts[0].casefold().split())
+        legacy = len(parts) > 1
+        if legacy:
+            if len(parts) not in (3, 5):
+                raise OwnerError('Укажите название и время начала и окончания.')
+            if any(re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', value) is None for value in parts[1:3]):
+                raise OwnerError('Укажите время в формате ЧЧ:ММ.')
+            title = parts[0]
+            start_clock, end_clock = map(time.fromisoformat, parts[1:3])
+            before = after = None
+            if len(parts) == 5:
+                if any(re.fullmatch(r'[0-9]{1,4}', value) is None for value in parts[3:]):
+                    raise OwnerError('Буферы задайте неотрицательными минутами.')
+                before, after = map(int, parts[3:])
+        elif move := re.fullmatch(r'перенеси(?:те)? (?:на|в) ([01]?[0-9]|2[0-3]):([0-5][0-9])', text.strip(), re.I):
+            title = card.title or ''
+            if card.start is None or card.end is None:
+                raise OwnerError('Во сколько закончится событие? Напишите время начала и окончания.')
+            start_clock = time(int(move[1]), int(move[2]))
+            finish = datetime.combine(day, start_clock) + (card.end - card.start)
+            if finish.date() != day:
+                raise OwnerError('Окончание выходит за пределы дня. Укажите время начала и окончания.')
+            end_clock = finish.time()
+            before = after = None
+        else:
+            try:
+                fields = event_text(text, reference=day)
+            except ValueError as exc:
+                if isinstance(exc, OwnerError):
+                    raise
+                raise OwnerError('Укажите точную дату и время ЧЧ:ММ–ЧЧ:ММ.') from None
+            if fields.day is not None:
+                day = fields.day
+            elif fields.weekday is not None:
+                offset = (fields.weekday - day.weekday()) % 7
+                day += timedelta(days=offset if offset <= 3 else offset - 7)
+            title = fields.title or card.title or ''
+            start_clock = fields.start or (card.start.timetz().replace(tzinfo=None) if card.start else None)
+            end_clock = fields.end or (card.end.timetz().replace(tzinfo=None) if card.end else None)
+            before, after = fields.before, fields.after
+        label = ' '.join(title.casefold().split())
         matches = [item for item in catalog if label in {
             ' '.join(value.casefold().split()) for value in (item['key'], item['name'], *item['aliases'])}]
-        if not label or len(matches) != 1:
+        if not label:
+            raise OwnerError('Как назвать событие?')
+        if len(title) > 256:
+            raise OwnerError('Сократите название события до 256 символов.')
+        if len(matches) > 1 or (legacy and not matches):
             raise OwnerError('Укажите точную категорию или однозначный псевдоним.')
-        defaults = matches[0]
-        category = categories[defaults['key']]
-        if any(re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', value) is None for value in parts[1:3]):
-            raise OwnerError('Укажите время в формате ЧЧ:ММ.')
-        day = date.fromisoformat(card.date)
-        start, end = [datetime.combine(day, time.fromisoformat(value), MOSCOW) for value in parts[1:3]]
+        if start_clock is None or end_clock is None:
+            raise OwnerError('Укажите время начала и окончания, например 09:00–10:00.')
+        start, end = [datetime.combine(day, value, MOSCOW) for value in (start_clock, end_clock)]
         if end <= start:
             raise OwnerError('Окончание должно быть позже начала в тот же день.')
-        if len(parts) == 5:
-            if any(re.fullmatch(r'[0-9]{1,4}', value) is None for value in parts[3:]):
-                raise OwnerError('Буферы задайте неотрицательными минутами.')
-            before, after = map(int, parts[3:])
-        else:
-            before, after = category.before, category.after
-            if not _number(before) or not _number(after):
-                raise OwnerError('Укажите минуты до и после события явно.')
-        proposal = dict(category_id=category.id, category_key=category.slug, title=category.name,
+        defaults = matches[0] if matches else None
+        category = categories[defaults['key']] if defaults else None
+        same_category = category is not None and _category(original, categories) == category
+        if before is None:
+            before = card.before if same_category and card.before is not None else category.before if category else 0
+        if after is None:
+            after = card.after if same_category and card.after is not None else category.after if category else 0
+        if not _number(before) or not _number(after):
+            raise OwnerError('Сколько минут дороги до и после? Допишите «дорога 5/10».')
+        if max(before, after) > 1440:
+            raise OwnerError('Укажите дорогу не длиннее суток с каждой стороны.')
+        title = category.name if category else title
+        proposal = dict(category_id=category.id if category else None,
+                        category_key=category.slug if category else None, title=title,
                         start=start.isoformat(), end=end.isoformat(), before=before, after=after,
-                        defaults=_defaults(defaults))
-        if not _guard(connection, row, proposal, category, strict=True):
+                        defaults=_defaults(defaults) if defaults else None)
+        if category is not None:
+            safe = _guard(connection, row, proposal, category, strict=True)
+        else:
+            midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+            safe = connection.execute(select(events.c.id).where(
+                events.c.title == title, events.c.event_start >= stored(midnight),
+                events.c.event_start < stored(midnight + timedelta(days=1))).limit(1)).first() is None
+            for obj in connection.execute(select(objects).where(objects.c.source == row.source)):
+                if json.loads(obj.proposal).get('title') == title:
+                    target = json.loads(obj.target)
+                    if (obj.tombstone or _owner_touched(connection, obj, target)
+                            or _owner_override(connection, target)
+                            or _snapshot(connection, target) != obj.snapshot):
+                        safe = False
+        if not safe:
             raise OwnerError('Есть регулярное событие или ручное изменение; уточните вручную.')
         token = _hash([row.id, row.key, row.kind, row.source, row.object_id, row.proposal, proposal])
-        return proposal, ReviewCorrection(category.name, start, end, before, after, token)
+        return proposal, ReviewCorrection(title, start, end, before, after, token)
 
     def prepare_correction(self, item: int, key: str, text: str) -> ReviewCorrection:
         engine = create_db_engine(self.database)

@@ -12,6 +12,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from aiogram import BaseMiddleware, Dispatcher
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -107,6 +108,7 @@ def review_notification(card: ReviewCard) -> tuple[str, InlineKeyboardMarkup]:
     if card.can_preview:
         controls.append(InlineKeyboardButton(text="Фото фрагмента", callback_data=f"review:photo:{suffix}"))
     controls.append(InlineKeyboardButton(text="Следующая", callback_data=f"review:next:{suffix}"))
+    controls.append(InlineKeyboardButton(text="Отложить", callback_data=f"review:defer:{suffix}"))
     return _review_details(card), InlineKeyboardMarkup(inline_keyboard=[[item] for item in controls])
 
 
@@ -124,6 +126,8 @@ def build_dispatcher(
     mini_url: str | None = None,
     planner_reviews: PlannerReviews | None = None,
     review_preview: Callable[[int, str], bytes | None] | None = None,
+    defer_review: Callable[[int], None] | None = None,
+    activate_review: Callable[[int], None] | None = None,
 ) -> Dispatcher:
     """Build an owner-only dispatcher with durable additive review approvals.
 
@@ -149,7 +153,7 @@ def build_dispatcher(
         return InlineKeyboardButton(text=label, callback_data="owner:" + token)
 
     async def send(message: Message, text: str, buttons: list[InlineKeyboardButton] | None = None,
-                   *, protect: bool = False):
+                   *, protect: bool = False, replace_card: bool = False):
         if buttons:
             group = secrets.token_urlsafe(16)
             for item in buttons:
@@ -157,6 +161,20 @@ def build_dispatcher(
                     token = item.callback_data[6:]
                     pending[token] = replace(pending[token], group=group)
         chunks = pages(text)
+        if (replace_card and len(chunks) == 1 and message.from_user is not None
+                and message.from_user.id == message.bot.id):
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[b] for b in buttons]) if buttons else None
+            if message.text == text and message.reply_markup == keyboard:
+                return
+            try:
+                await message.edit_text(chunks[0], parse_mode=None, reply_markup=keyboard,
+                                        link_preview_options=LinkPreviewOptions(is_disabled=True))
+                return
+            except TelegramBadRequest as exc:
+                if "message is not modified" in exc.message:
+                    return
+                if "message can't be edited" not in exc.message and "message to edit not found" not in exc.message:
+                    raise
         for index, chunk in enumerate(chunks):
             keyboard = InlineKeyboardMarkup(inline_keyboard=[[b] for b in buttons]) if buttons and index == len(chunks) - 1 else None
             await message.answer(chunk, parse_mode=None, reply_markup=keyboard,
@@ -175,7 +193,8 @@ def build_dispatcher(
         controls.extend(mini_buttons() or [InlineKeyboardButton(text="Mini App", callback_data="menu:mini")])
         return controls
 
-    async def show_review(message: Message, section: str | None = None, current: int | None = None, direction: int = 1):
+    async def show_review(message: Message, section: str | None = None, current: int | None = None,
+                          direction: int = 1, *, replace_card: bool = False):
         if planner_reviews is None:
             await send(message, "Проверка расписания временно недоступна.")
             return
@@ -186,16 +205,18 @@ def build_dispatcher(
                 break
         if card is None:
             await send(message, "В этом разделе нет записей." if section is not None else
-                       "Нет ожидающих предложений.", review_sections())
+                       "Нет ожидающих предложений.", review_sections(), replace_card=replace_card)
         else:
-            await review_card(message, card)
+            await review_card(message, card, replace_card=replace_card)
 
     def review_sections() -> list[InlineKeyboardButton]:
         return [button(label, "review-browse", (section, None, 1)) for label, section in (
             ("Готово к решению", "ready"), ("Нужно уточнить", "clarify"), ("Импорт", "import"),
         )]
 
-    async def review_card(message: Message, card: ReviewCard):
+    async def review_card(message: Message, card: ReviewCard, *, replace_card: bool = False):
+        if activate_review is not None and (card.action is not None or card.can_edit):
+            await asyncio.to_thread(activate_review, card.id)
         controls = []
         if card.action == "approve":
             controls.append(InlineKeyboardButton(
@@ -211,9 +232,9 @@ def build_dispatcher(
         controls.extend([
             button("Предыдущая", "review-browse", (card.section, card.id, -1)),
             button("Следующая", "review-browse", (card.section, card.id, 1)),
-            button("Отложить", "review-defer", None),
+            InlineKeyboardButton(text="Отложить", callback_data=f"review:defer:{card.id}:{_review_key(card.key)}"),
         ])
-        await send(message, _review_details(card), controls + review_sections(), protect=True)
+        await send(message, _review_details(card), controls + review_sections(), protect=True, replace_card=replace_card)
 
     async def photo(message: Message, item: int, key: str):
         if review_preview is None:
@@ -398,25 +419,29 @@ def build_dispatcher(
                 raise OwnerError("Формат: /undo [ID изменения].")
             await receipt(message, await asyncio.to_thread(service.undo, int(values[1]) if len(values) == 2 else None))
 
-    async def action(message: Message, value):
+    async def action(message: Message, value, *, confirm: bool = False):
         preview = await asyncio.to_thread(service.preview, value)
-        if preview.requires_confirmation:
-            await send(message, preview.text + "\nПодтвердите в течение 5 минут. Если расписание изменится, нужен новый просмотр.", [button("Подтвердить", "apply", (value, preview.revision)), button("Не применять", "dismiss", None)])
+        if preview.requires_confirmation or confirm:
+            title = f"{value.title}\n" if isinstance(value, AddEvent) else ""
+            await send(message, title + preview.text + "\nПодтвердите в течение 5 минут. Если расписание изменится, нужен новый просмотр.",
+                       [button("Подтвердить", "apply", (value, preview.revision)), button("Не применять", "dismiss", None)],
+                       protect=confirm)
         else:
             result = await asyncio.to_thread(service.apply, value, expected=preview.revision)
             await receipt(message, result)
 
-    async def parsed(message: Message, value: Parsed):
+    async def parsed(message: Message, value: Parsed, *, confirm: bool = False):
         if value.query is not None:
             await query(message, value.query)
         elif value.question is not None:
-            await send(message, value.question, [button(label, "text", text) for label, text in value.choices])
+            await send(message, value.question,
+                       [button(label, "text", (text, confirm)) for label, text in value.choices])
         elif value.new_rule is not None:
             await send(message, "Для нового события: сохранить длительность и дорогу как правило категории? Уже существующие события не изменятся.", [button("Запомнить правило", "rule", (value.action, value.new_rule)), button("Только в этот раз", "action", value.action)])
         elif value.action is not None:
-            await action(message, value.action)
+            await action(message, value.action, confirm=confirm)
 
-    async def text(message: Message, value: str):
+    async def text(message: Message, value: str, *, confirm: bool = False):
         nonlocal editing
         value = value.strip()
         if value.startswith("/"):
@@ -425,12 +450,14 @@ def build_dispatcher(
                 if pending[token].kind in {"review-edit", "review-correct"}:
                     del pending[token]
         elif editing is not None:
-            draft, editing = editing, None
+            draft = editing
             if draft.expires <= monotonic() or planner_reviews is None:
+                editing = None
                 await send(message, "Уточнение устарело. Откройте /pending заново.")
                 return
             item, key = draft.value
             proposal = await asyncio.to_thread(planner_reviews.prepare_correction, item, key, value)
+            editing = None
             await send(message,
                        f"Проверьте исправление:\n{proposal.title}\n"
                        f"{stamp(proposal.start)} — {stamp(proposal.end)} (Москва)\n"
@@ -445,8 +472,7 @@ def build_dispatcher(
             await query(message, ("menu",))
             return
         if command == "/add" and len(value.split()) == 1:
-            await send(message, 'Добавление: /add "Название" YYYY-MM-DD HH:MM HH:MM CATEGORY\n'
-                       '/rules — доступные категории. /menu — вернуться без изменения.')
+            await send(message, "Напишите событие обычным текстом: например, «встреча в субботу 17:30–21:30».")
             return
         # Commands need no private calendar preload; natural text resolves references
         # over a bounded current-month + two-month range, or today's occurrences.
@@ -458,7 +484,8 @@ def build_dispatcher(
             for _ in range(2):
                 last = (last.replace(day=28) + timedelta(days=4)).replace(day=1)
             entries = await asyncio.to_thread(service.snapshot, Span(current.start, last))
-        await parsed(message, parse(value, now=clock(), categories=tuple(categories), entries=tuple(entries)))
+        await parsed(message, parse(value, now=clock(), categories=tuple(categories), entries=tuple(entries)),
+                     confirm=confirm or not value.startswith("/"))
 
     @dispatcher.message()
     async def handle_message(message: Message):
@@ -494,7 +521,7 @@ def build_dispatcher(
                     del pending[token]
             command = payload[5:]
             if command == "add":
-                await send(message, 'Добавление: /add "Название" YYYY-MM-DD HH:MM HH:MM CATEGORY\n/rules — доступные категории. /menu — вернуться.')
+                await send(message, "Напишите событие обычным текстом: например, «встреча в субботу 17:30–21:30».")
             elif command == "more":
                 await send(message, "Синхронизация и помощь", [
                     InlineKeyboardButton(text=label, callback_data="menu:" + value)
@@ -503,7 +530,7 @@ def build_dispatcher(
             elif command in {"today", "week", "pending", "requests", "mini", "sync", "help", "menu"}:
                 await handle_message(message.model_copy(update={"text": "/" + command}))
             return
-        if match := re.fullmatch(r"review:(approve|view|photo|next):([1-9][0-9]*):([0-9a-f]{16})", payload):
+        if match := re.fullmatch(r"review:(approve|view|photo|next|defer):([1-9][0-9]*):([0-9a-f]{16})", payload):
             if planner_reviews is None:
                 await send(message, "Проверка расписания временно недоступна.")
                 return
@@ -515,13 +542,20 @@ def build_dispatcher(
                     if card.action != "approve":
                         await send(message, "Это действие недоступно для карточки. Откройте /pending заново.")
                     else:
-                        await send(message, await asyncio.to_thread(planner_reviews.decide, card.id, card.key, "approve"))
+                        result = await asyncio.to_thread(planner_reviews.decide, card.id, card.key, "approve")
+                        await send(message, result, replace_card=True)
                 elif match[1] == "photo" and card.can_preview:
                     await photo(message, card.id, card.key)
                 elif match[1] == "next":
-                    await show_review(message, card.section, card.id)
+                    await show_review(message, card.section, card.id, replace_card=True)
+                elif match[1] == "defer":
+                    editing = None
+                    if defer_review is not None:
+                        await asyncio.to_thread(defer_review, card.id)
+                    await send(message, "Оставлено на проверке. Запись можно открыть через /pending.",
+                               review_sections(), replace_card=True)
                 else:
-                    await review_card(message, card)
+                    await review_card(message, card, replace_card=True)
             except (OwnerError, ValueError):
                 await send(message, "Карточка недоступна. Откройте /pending заново.")
             except SQLAlchemyError:
@@ -548,10 +582,7 @@ def build_dispatcher(
                 del pending[token]
         try:
             if value.kind == "review-browse":
-                await show_review(message, *value.value)
-            elif value.kind == "review-defer":
-                editing = None
-                await send(message, "Оставлено на проверке. Новое уведомление не отправлено.", review_sections())
+                await show_review(message, *value.value, replace_card=True)
             elif value.kind in {"review-confirm", "review-edit"} and planner_reviews is not None:
                 item, key, *decision = value.value
                 card = await asyncio.to_thread(planner_reviews.card, item)
@@ -564,10 +595,10 @@ def build_dispatcher(
                                 button("Не применять", "dismiss", None)], protect=True)
                 elif value.kind == "review-edit" and card.can_edit:
                     editing = _Pending(monotonic() + 300, "review-edit", (item, key))
-                    await send(message, "Пришлите одним приватным сообщением:\nкатегория | 09:00 | 10:00\n"
-                               "или категория | 09:00 | 10:00 | минуты до | минуты после\n"
-                               "Используйте название, ключ или псевдоним объявленной категории; /rules — список. "
-                               "Дата остаётся из карточки. /menu или любая команда — выйти без изменения.")
+                    await send(message, "Напишите, что исправить, обычным текстом. "
+                               "Например: «встреча в субботу 17:30–21:30» или «перенеси на 18:00». "
+                               "Если данных не хватит, уточню. /menu — вернуться без изменений.",
+                               protect=True, replace_card=True)
             elif value.kind == "review-decide" and planner_reviews is not None:
                 await send(message, await asyncio.to_thread(planner_reviews.decide, *value.value))
             elif value.kind == "review-correct" and planner_reviews is not None:
@@ -588,17 +619,18 @@ def build_dispatcher(
             elif value.kind == "request-decide" and meeting_requests is not None:
                 item_id, decision, version, span = value.value
                 item = await asyncio.to_thread(meeting_requests.decide, item_id, decision, expected=version, counter=span)
-                text = request_details(item)
+                details = request_details(item)
                 if decision == "counter":
-                    text += f"\n\nТекст для копирования в личный чат:\nПредлагаю встретиться {stamp(item.start)} — {stamp(item.end)} (Москва). Встреча пока не подтверждена.\n\nВремя не забронировано. Отправьте текст самостоятельно."
-                await send(message, text)
+                    details += f"\n\nТекст для копирования в личный чат:\nПредлагаю встретиться {stamp(item.start)} — {stamp(item.end)} (Москва). Встреча пока не подтверждена.\n\nВремя не забронировано. Отправьте текст самостоятельно."
+                await send(message, details)
             elif value.kind == "apply":
                 mutation, revision = value.value
                 await receipt(message, await asyncio.to_thread(service.apply, mutation, expected=revision, confirmed=True))
             elif value.kind == "undo":
                 await receipt(message, await asyncio.to_thread(service.undo, value.value))
             elif value.kind == "text":
-                await text(message, value.value)
+                value_text, confirm = value.value
+                await text(message, value_text, confirm=confirm)
             elif value.kind == "action":
                 await action(message, value.value)
             elif value.kind == "rule":

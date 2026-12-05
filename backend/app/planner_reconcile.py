@@ -34,7 +34,7 @@ from app.calendar_store import (
     vacations,
 )
 from app.db import Category, create_db_engine
-from app.owner_service import aliases, changes
+from app.owner_service import aliases, changes, ensure_default_category
 from app.owner_types import OwnerError
 from app.planner_cache import recognize_changed_cells
 from app.work_calendar import load_work_calendar
@@ -605,31 +605,40 @@ def resolve_pending(database, id: int, decision: str, *, expected_key: str | Non
                 return "Предложение отклонено."
             if kind in ("add", "ocr_add", "import_add") and decision == "approve":
                 proposal = corrected if corrected is not None else json.loads(row.proposal)
-                categories, catalog = _catalog(connection)
-                category = categories.get(proposal["category_key"])
-                if (category is None or category.id != proposal["category_id"] or
-                        category.name != proposal["title"] or
-                        (corrected is None and (
-                            (category.before or 0) != proposal["before"] or
-                            (category.after or 0) != proposal["after"]))):
-                    raise OwnerError("Категория изменена; повторите импорт перед подтверждением.")
-                if kind in ("ocr_add", "import_add"):
-                    defaults = next(item for item in catalog if item["key"] == category.slug)
-                    if proposal["defaults"] != _defaults(defaults):
+                neutral = corrected is not None and proposal["category_key"] is None
+                if neutral:
+                    category = ensure_default_category(connection)
+                    if not category.blocking:
+                        raise OwnerError("Выберите категорию, которая блокирует время.")
+                    proposal.update(category_id=category.id, category_key=category.slug)
+                else:
+                    categories, catalog = _catalog(connection)
+                    category = categories.get(proposal["category_key"])
+                    if (category is None or category.id != proposal["category_id"] or
+                            (category.name != proposal["title"] and corrected is None) or
+                            (corrected is None and (
+                                (category.before or 0) != proposal["before"] or
+                                (category.after or 0) != proposal["after"]))):
                         raise OwnerError("Категория изменена; повторите импорт перед подтверждением.")
-                    # Reviewed imports never change a recurrence or override an owner decision.
-                    if connection.execute(select(routines.c.key).where(
-                            routines.c.category_id == category.id).limit(1)).first():
-                        raise OwnerError("У категории есть регулярное событие; уточните изменение вручную.")
-                    midnight = datetime.fromisoformat(proposal["start"]).replace(
-                        hour=0, minute=0, second=0, microsecond=0)
-                    if connection.execute(select(events.c.id).where(
-                            events.c.category_id == category.id,
-                            events.c.event_start >= stored(midnight),
-                            events.c.event_start < stored(midnight + timedelta(days=1))).limit(1)).first():
-                        raise OwnerError("На эту дату уже есть событие категории; уточните вручную.")
+                    if kind in ("ocr_add", "import_add"):
+                        defaults = next(item for item in catalog if item["key"] == category.slug)
+                        if proposal["defaults"] != _defaults(defaults):
+                            raise OwnerError("Категория изменена; повторите импорт перед подтверждением.")
+                        # Reviewed imports never change a recurrence or override an owner decision.
+                        if connection.execute(select(routines.c.key).where(
+                                routines.c.category_id == category.id).limit(1)).first():
+                            raise OwnerError("У категории есть регулярное событие; уточните изменение вручную.")
+                        midnight = datetime.fromisoformat(proposal["start"]).replace(
+                            hour=0, minute=0, second=0, microsecond=0)
+                        if connection.execute(select(events.c.id).where(
+                                events.c.category_id == category.id,
+                                events.c.event_start >= stored(midnight),
+                                events.c.event_start < stored(midnight + timedelta(days=1))).limit(1)).first():
+                            raise OwnerError("На эту дату уже есть событие категории; уточните вручную.")
                 for obj in connection.execute(select(objects).where(objects.c.source == row.source)):
-                    if json.loads(obj.proposal).get("category_key") == proposal["category_key"]:
+                    prior = json.loads(obj.proposal)
+                    if (prior.get("category_key") == proposal["category_key"]
+                            and (not neutral or prior.get("title", "").casefold() == proposal["title"].casefold())):
                         target = json.loads(obj.target)
                         if (obj.tombstone or _owner_touched(connection, obj, target) or
                                 _snapshot(connection, target) != obj.snapshot):
@@ -637,8 +646,9 @@ def resolve_pending(database, id: int, decision: str, *, expected_key: str | Non
                 start = datetime.fromisoformat(proposal["start"])
                 end = datetime.fromisoformat(proposal["end"])
                 window = Span(start - timedelta(days=1), end + timedelta(days=1))
-                if any(entry.category_key == proposal["category_key"] and
-                       entry.timing.event.start == start and entry.timing.event.end == end
+                if any(entry.category_key == proposal["category_key"]
+                       and (not neutral or (entry.title or "").casefold() == proposal["title"].casefold())
+                       and entry.timing.event.start == start and entry.timing.event.end == end
                        for entry in private_events(read_calendar(connection, window), window, load_work_calendar())):
                     raise OwnerError("Такое событие уже есть; отклоните предложение.")
                 target = _write(connection, proposal)

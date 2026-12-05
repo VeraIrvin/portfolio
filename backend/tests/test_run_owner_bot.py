@@ -50,15 +50,16 @@ def test_native_command_menu_is_registered_for_owner_chat_only():
     assert bot.set_chat_menu_button.await_args.kwargs["chat_id"] == 42
 
 
-@pytest.mark.parametrize(("key", "current", "expected"), [
-    ("planner-review:10:14", True, True),
-    ("planner-review:10:14", False, False),
-    ("sync-accepted:synthetic", True, False),
+@pytest.mark.parametrize(("key", "item", "current", "expected"), [
+    ("planner-review:10:14", None, True, True),
+    ("planner-review:10:14", None, False, False),
+    ("planner-review:10:14", 12, True, True),
+    ("sync-accepted:synthetic", None, True, False),
 ])
-def test_review_push_only_sends_current_card_not_import_summary(monkeypatch, key, current, expected):
+def test_review_push_only_sends_current_card_not_import_summary(monkeypatch, key, item, current, expected):
     class Queue:
         def claim(self, now):
-            return Notice(key, 42, "Synthetic import summary", 1)
+            return Notice(key, 42, "Synthetic import summary", 1, item)
 
         def finish(self, notice, now, *, delivered):
             assert delivered
@@ -75,7 +76,7 @@ def test_review_push_only_sends_current_card_not_import_summary(monkeypatch, key
     monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(sync_notice_loop(bot, Queue(), SimpleNamespace(notification=notification)))
-    assert calls == ([(10, 14)] if key.startswith("planner-review:") else [])
+    assert calls == ([(item or 10, item or 14)] if key.startswith("planner-review:") else [])
     if expected:
         call = bot.send_message.await_args
         assert call.args == (42, "Карточка для владельца")

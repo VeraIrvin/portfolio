@@ -163,3 +163,50 @@ def test_edit_title_with_explicit_overnight_dates():
     assert action.title == "Синтетическое занятие"
     assert action.category == "lab"
     assert action.times.end == local_at(date(2026, 12, 10), time(0, 30))
+
+
+def test_unknown_natural_title_has_exact_date_choices_and_neutral_buffers():
+    value = parse("встреча в субботу 17:30-21:30", now=datetime(2098, 6, 12, tzinfo=timezone.utc))
+    assert value.action is None
+    assert value.choices
+    action = parse(value.choices[0][1], now=datetime(2098, 6, 12, tzinfo=timezone.utc)).action
+    assert isinstance(action, AddEvent)
+    assert action.title == "встреча" and action.category is None
+    assert action.times.start.weekday() == 5
+    assert action.times.start.time() == time(17, 30)
+    assert action.times.end.time() == time(21, 30)
+    assert action.times.busy_start == action.times.start
+    assert action.times.busy_end == action.times.end
+    assert action.remember is None
+
+
+def test_natural_exact_date_preserves_title_and_explicit_buffers():
+    value = parsed("Синтетический семинар 2098-06-11 9:00–10:00 дорога 5/7")
+    assert value.action.title == "Синтетический семинар"
+    assert value.action.times.start == local_at(date(2098, 6, 11), time(9))
+    assert value.action.times.busy_start == local_at(date(2098, 6, 11), time(8, 55))
+
+
+def test_natural_known_category_unknown_buffers_asks_only_for_buffers():
+    category = OwnerCategory("sample", "Synthetic", before=None, after=None)
+    value = parse("Synthetic 2098-06-11 09:00-10:00", now=NOW, categories=(category,))
+    assert value.action is None
+    assert "дороги" in value.question
+
+
+def test_natural_conflicting_explicit_date_and_weekday_is_not_applied():
+    with pytest.raises(OwnerError, match="расходятся"):
+        parsed("Synthetic 2098-06-11 в понедельник 09:00-10:00")
+
+
+def test_natural_date_and_title_request_only_missing_time():
+    value = parsed("Синтетический семинар в субботу")
+    assert value.action is None
+    assert value.question == "Укажите время начала и окончания, например 09:00–10:00."
+
+
+def test_known_category_explicit_natural_buffers_stay_categorized():
+    value = parsed("Лаборатория 2098-06-11 09:00-10:00 дорога 5/7")
+    assert value.action.category == "lab"
+    assert value.action.times.busy_start == local_at(date(2098, 6, 11), time(8, 55))
+    assert value.new_rule is None
