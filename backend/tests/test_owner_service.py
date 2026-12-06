@@ -359,14 +359,14 @@ def test_stale_category_button_does_not_change_other_events(owner):
 def test_delete_day_includes_one_occurrence_and_undo_preserves_series(owner):
     day = date(2026, 2, 2)
     apply(owner, AddEvent("Synthetic appointment", times()))
-    revision, entries = owner.deletion_options(day)
+    revision, entries = owner.events_for_day(day)
     routine, independent = entries
     assert routine.ref == "r:weekly:2026-02-02"
     deleted = owner.apply(Cancel(routine.ref), expected=revision, confirmed=True)
-    assert owner.deletion_options(day)[1] == [independent]
-    assert [entry.ref for entry in owner.deletion_options(date(2026, 2, 9))[1]] == ["r:weekly:2026-02-09"]
+    assert owner.events_for_day(day)[1] == [independent]
+    assert [entry.ref for entry in owner.events_for_day(date(2026, 2, 9))[1]] == ["r:weekly:2026-02-09"]
     owner.undo(deleted.change_id)
-    assert owner.deletion_options(day)[1] == entries
+    assert owner.events_for_day(day)[1] == entries
 
 
 def test_invalid_later_date_rolls_back_whole_batch(owner):

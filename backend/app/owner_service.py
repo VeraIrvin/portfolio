@@ -209,7 +209,7 @@ class OwnerService:
             connection.exec_driver_sql("BEGIN")
             return self._entries(connection, window)
 
-    def deletion_options(self, day: date) -> tuple[int, list[OwnerEntry]]:
+    def events_for_day(self, day: date) -> tuple[int, list[OwnerEntry]]:
         with self.engine.connect() as connection:
             connection.exec_driver_sql("BEGIN")
             return self._revision(connection), self._entries(
@@ -650,7 +650,7 @@ class OwnerService:
             latest = connection.execute(select(changes).order_by(changes.c.id.desc()).limit(1)).first()
             if (latest is None or latest.id != change_id or latest.undone
                     or latest.after_revision != self._revision(connection)):
-                raise OwnerError("Расписание изменилось. Категорию можно изменить в личном календаре.")
+                raise OwnerError("Расписание изменилось. Категорию можно изменить через /change.")
             before, after = _decode(latest.before_rows), _decode(latest.after_rows)
             created = after.get(events.name, [])
             if not created or before.get(events.name):

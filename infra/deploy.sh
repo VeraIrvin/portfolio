@@ -88,7 +88,6 @@ def arguments(argv):
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--timeout', type=int, default=60)
     parser.add_argument('--with-bot', action='store_true', help='Explicitly stop/start the optional bot too')
-    parser.add_argument('--with-mini', action='store_true', help='Explicitly enable the production Mini overlay')
     parser.add_argument('--initial', action='store_true', help='First activation only: no database, sidecars, or existing containers')
     parser.add_argument('--worker-quiesced', action='store_true', required=True,
                         help='Affirm independent database writers/Drive worker are stopped or absent')
@@ -149,8 +148,6 @@ def activate(args, infra):
         compose = DOCKER + ['compose', '--project-name', 'schedule', '--profile', 'bot',
                             '--env-file', str(env_file), '-f', str(infra / 'compose.yaml'),
                             '-f', str(infra / 'compose.production.yaml')]
-        if args.with_mini:
-            compose += ['-f', str(infra / 'compose.mini.yaml')]
         roles = ['schedule', 'bot'] if args.with_bot else ['schedule']
 
         def command(tail, capture=False):

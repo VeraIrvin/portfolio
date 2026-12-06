@@ -47,9 +47,6 @@ services:
     ports: ["127.0.0.1:$port:8765"]
     environment:
       SCHEDULE_DB_PATH: /app/data/schedule.sqlite3
-      SCHEDULE_MINI_ENABLED: "1"
-      OWNER_TELEGRAM_ID: "42"
-      TELEGRAM_BOT_TOKEN: "$token"
       SCHEDULE_MEETING_MIN_MINUTES: "5"
     volumes: ["synthetic-data:/app/data"]
     read_only: true
@@ -74,57 +71,13 @@ compose up -d
 wait_ready
 curl --noproxy '*' -fs "$base/healthz" >/dev/null
 curl --noproxy '*' -fs "$base/schedule/" | grep -q '<title>Schedule</title>'
-curl --noproxy '*' -fs "$base/schedule/mini/" | grep -q '<title>Private schedule</title>'
+test "$(curl --noproxy '*' -fs "$base/schedule/mini/")" = 'Telegram Mini App is no longer available.'
 api="$base/schedule/api/public/calendar"
 test "$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' "$api")" = 503
 compose exec -T schedule python -m app.calendar_admin init - < backend/examples/calendar.synthetic.json
-compose exec -T schedule python -c 'import pymupdf, sys; doc = pymupdf.open(); doc.new_page(); sys.stdout.buffer.write(doc.tobytes())' > "$work/synthetic.pdf"
-# Exercise real Mini authentication and PDF upload without Telegram or Drive.
-python3 - "$base" "$token" "$work/synthetic.pdf" <<'PY'
-import hashlib
-import hmac
-import json
-import sys
-import time
-from pathlib import Path
-from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import ProxyHandler, Request, build_opener
-
-base = sys.argv[1] + '/schedule/api/owner'
-client = build_opener(ProxyHandler({}))
-def request(path, body=None, token=None):
-    is_pdf = isinstance(body, bytes)
-    headers = {'Content-Type': 'application/pdf' if is_pdf else 'application/json'}
-    if token:
-        headers['Authorization'] = 'Bearer ' + token
-    payload = body if is_pdf or body is None else json.dumps(body).encode()
-    req = Request(base + path, data=payload, headers=headers)
-    try:
-        return client.open(req, timeout=5)
-    except HTTPError as exc:
-        return exc
-
-def signed(user):
-    fields = {'auth_date': str(int(time.time())), 'user': json.dumps({'id': user})}
-    check = '\n'.join(f'{key}={value}' for key, value in sorted(fields.items()))
-    key = hmac.new(b'WebAppData', sys.argv[2].encode(), hashlib.sha256).digest()
-    return urlencode({**fields, 'hash': hmac.new(key, check.encode(), hashlib.sha256).hexdigest()})
-
-for route in ('/calendar', '/requests', '/pending', '/sync-status'):
-    denied = request(route)
-    assert denied.code == 401 and denied.headers['Cache-Control'] == 'no-store'
-pdf = Path(sys.argv[3]).read_bytes()
-assert request('/import', pdf).code == 401
-foreign = request('/auth/telegram', {'init_data': signed(43)})
-assert foreign.code in (401, 403) and 'token' not in json.load(foreign)
-login = request('/auth/telegram', {'init_data': signed(42)})
-assert login.code == 200 and login.headers['Cache-Control'] == 'no-store'
-token = json.load(login)['token']
-assert request('/calendar?view=week&date=2031-02-04', token=token).code == 200
-upload = request('/import', pdf, token)
-assert upload.code == 200 and json.load(upload)['mode'] == 'applied'
-PY
+for route in calendar requests pending sync-status; do
+  test "$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' "$base/schedule/api/owner/$route")" = 401
+done
 compose exec -T schedule env \
   OWNER_TELEGRAM_ID=42 TELEGRAM_BOT_TOKEN="$token" SCHEDULE_PUBLIC_URL=https://example.com/schedule/ \
   python -m app.run_owner_bot --check-config
@@ -140,4 +93,4 @@ assert all(set(item) == {"label", "color", "start", "end"} for item in data["bus
 '
 compose exec -T schedule python -m app.calendar_admin pause
 test "$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' "$api")" = 503
-printf 'Container smoke passed: routes, Mini authorization and PDF, migrations, public calendar, persistent SQLite volume and offline bot configuration\n'
+printf 'Container smoke passed: routes, Mini App retirement, migrations, public calendar, persistent SQLite volume and offline bot configuration\n'

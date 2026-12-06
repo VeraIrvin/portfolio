@@ -12,6 +12,7 @@ test('renders the built schedule under its canonical subpath', async ({ page, re
   await expect(page.getByRole('heading', { name: 'Schedule', exact: true })).toBeVisible();
   await expect(page.getByRole('status')).toHaveText('Schedule unavailable');
   await expect(page.locator('meta[name=robots]')).toHaveAttribute('content', 'noindex, nofollow');
+  await expect(page.locator('link[rel=icon]')).toHaveAttribute('href', '/assets/images/favicon.png');
   await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
 });
 

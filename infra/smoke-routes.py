@@ -84,18 +84,18 @@ def no_public_cache(headers, label):
 def check_schedule(origin, published):
     status, headers, _ = origin.get("/schedule")
     require(status == 308 and headers.get("location") == "/schedule/", "canonical /schedule redirect failed")
-    assets = set()
-    for path, title in (("/schedule/", b"Schedule"), ("/schedule/mini/", b"Private schedule")):
-        status, headers, body = origin.get(path)
-        require(status == 200 and b"<title>" + title + b"</title>" in body, f"built shell missing: {path}")
-        no_public_cache(headers, path)
-        if path.endswith("/mini/"):
-            require("frame-ancestors" in headers.get("content-security-policy", "") and
-                    headers.get("referrer-policy") == "no-referrer", "Mini App isolation headers missing")
-        linked = ASSET.findall(body)
-        require(any(asset.endswith(b".js") for asset in linked), f"compiled script missing: {path}")
-        assets.update(linked)
-    for asset in sorted(assets):
+    status, headers, body = origin.get("/schedule/")
+    require(status == 200 and b"<title>Schedule</title>" in body, "built Schedule shell missing")
+    no_public_cache(headers, "public shell")
+    require(b'href="/assets/images/favicon.png"' in body, "portfolio favicon missing")
+    linked = set(ASSET.findall(body))
+    require(any(asset.endswith(b".js") for asset in linked), "compiled public script missing")
+
+    status, headers, body = origin.get("/schedule/mini/")
+    require(status == 200 and body == b"Telegram Mini App is no longer available."
+            and headers.get("content-type", "").startswith("text/plain"), "Mini App is still accessible")
+    no_public_cache(headers, "retired Mini App")
+    for asset in sorted(linked):
         status, headers, body = origin.get(asset.decode("ascii"))
         expected = "css" if asset.endswith(b".css") else "javascript"
         require(status == 200 and expected in headers.get("content-type", "") and body,

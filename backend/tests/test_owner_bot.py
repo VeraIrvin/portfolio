@@ -17,7 +17,16 @@ from aiogram.types import Update
 from app.calendar_domain import EventTiming, Span, free_spans, local_at
 from app.meeting_requests import MeetingError
 from app.owner_bot import build_dispatcher, review_notification
-from app.owner_types import AddEvents, Cancel, OwnerEntry, OwnerError, Preview, Receipt
+from app.owner_types import (
+    AddEvents,
+    Cancel,
+    Move,
+    OwnerEntry,
+    OwnerError,
+    Preview,
+    Receipt,
+    Times,
+)
 from app.planner_review import MissingReviewTime
 from app.run_owner_bot import sync_notice_loop
 from app.sync_notices import Notice
@@ -155,21 +164,13 @@ def test_unauthorized_updates_never_reach_service(data):
     assert started == []
 
 
-def test_mini_launch_button_is_only_sent_to_private_owner_chat():
+def test_menu_no_longer_launches_mini_app():
     async def scenario():
-        url = "https://example.invalid/schedule/mini/"
-        _, session, started, bot, dispatcher = harness(mini_url=url)
-        await feed(bot, dispatcher, message=message("/mini", sender=OWNER + 1))
-        await feed(bot, dispatcher, message=message("/start", kind="group"))
-        assert not session.calls and not started
-        await feed(bot, dispatcher, message=message("/mini"))
+        _, session, _, bot, dispatcher = harness()
         await feed(bot, dispatcher, message=message("/start"))
-        assert started == [True]
-        assert sent(session)[0].reply_markup.inline_keyboard[0][0].web_app.url == url
-        controls = [item for row in sent(session)[1].reply_markup.inline_keyboard for item in row]
-        assert any(item.web_app and item.web_app.url == url for item in controls)
-        assert any(item.callback_data == "menu:pending" for item in controls)
-
+        controls = [button for row in sent(session)[-1].reply_markup.inline_keyboard for button in row]
+        assert all(not button.web_app for button in controls)
+        assert {"menu:change", "menu:pending"} <= {button.callback_data for button in controls}
     asyncio.run(scenario())
 
 
@@ -352,7 +353,7 @@ def test_delete_lists_each_event_and_only_cancels_the_clicked_one(count):
         event = Span(local_at(day, time(16)), local_at(day, time(17)))
         entries = [OwnerEntry(f"e{i + 1}", f"Synthetic {i + 1}", EventTiming(event, event), "sample")
                    for i in range(count)]
-        service.deletion_options = lambda chosen: (service.revision, entries if chosen == day else [])
+        service.events_for_day = lambda chosen: (service.revision, entries if chosen == day else [])
         if count == 1:
             await feed(bot, dispatcher, callback_query=callback("menu:delete"))
         else:
@@ -380,7 +381,7 @@ def test_delete_buttons_do_not_apply_to_a_changed_calendar():
     async def scenario():
         service, session, _, bot, dispatcher = harness()
         span = Span(NOW, NOW + timedelta(hours=1))
-        service.deletion_options = lambda _: (service.revision, [OwnerEntry("e1", "Synthetic", EventTiming(span, span), "sample")])
+        service.events_for_day = lambda _: (service.revision, [OwnerEntry("e1", "Synthetic", EventTiming(span, span), "sample")])
         await feed(bot, dispatcher, message=message("/delete"))
         await feed(bot, dispatcher, message=message("сегодня"))
         chosen, = buttons(session)
@@ -388,6 +389,41 @@ def test_delete_buttons_do_not_apply_to_a_changed_calendar():
         await feed(bot, dispatcher, callback_query=callback(chosen))
         assert not service.applied
         assert "Откройте /delete заново" in sent(session)[-1].text
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("count", "change", "expected_start", "expected_end", "title"), [
+    (1, "перенеси на 18:00", (12, 18), (12, 19), None),
+    (2, "на 14 декабря с 15 до 17\nНазвание: Демонстрация", (14, 15), (14, 17), "Демонстрация"),
+    (1, "закончится в 19:00", (12, 16), (12, 19), None),
+    (1, "переименуй в Семинар", (12, 16), (12, 17), "Семинар"),
+    (1, "на 14 декабря", (14, 16), (14, 17), None),
+])
+def test_change_preserves_unmentioned_fields_and_applies_one_text(count, change, expected_start, expected_end, title):
+    async def scenario():
+        service, session, _, bot, dispatcher = harness()
+        day = date(2026, 12, 12)
+        span = Span(local_at(day, time(16)), local_at(day, time(17)))
+        entries = [OwnerEntry(f"e{i}", f"Synthetic {i}", EventTiming(span, span), "sample") for i in range(count)]
+        service.events_for_day = lambda chosen: (service.revision, entries if chosen == day else [])
+        await feed(bot, dispatcher, message=message("/change"))
+        assert "На какую дату" in sent(session)[-1].text
+        await feed(bot, dispatcher, message=message("11 декабря"))
+        assert "событий нет" in sent(session)[-1].text
+        await feed(bot, dispatcher, message=message("12 декабря"))
+        if count > 1:
+            assert "Какое событие изменить?" in sent(session)[-1].text
+            first, second = buttons(session)
+            assert first != second
+            await feed(bot, dispatcher, callback_query=callback(second))
+        assert sent(session)[-1].reply_markup is None and f"Synthetic {count - 1}" in sent(session)[-1].text
+        assert not service.applied
+        await feed(bot, dispatcher, message=message(change))
+        start = local_at(day.replace(day=expected_start[0]), time(expected_start[1]))
+        end = local_at(day.replace(day=expected_end[0]), time(expected_end[1]))
+        assert service.applied == [Move(entries[-1].ref, Times(start, end), title)]
+        await feed(bot, dispatcher, callback_query=callback(labeled(session, "Отменить изменение")))
+        assert ("undo", 12) in service.calls
     asyncio.run(scenario())
 
 

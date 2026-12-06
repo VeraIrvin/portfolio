@@ -50,9 +50,9 @@ from app.work_calendar import WorkCalendar, load_work_calendar
 logger = logging.getLogger(__name__)
 
 MENU_COMMANDS = (
-    ("mini", "Открыть личный календарь"),
     ("pending", "События на проверке"),
     ("add", "Добавить событие"),
+    ("change", "Изменить событие по дате"),
     ("delete", "Удалить событие по дате"),
     ("today", "Расписание на сегодня"),
     ("requests", "Заявки на встречу"),
@@ -66,7 +66,6 @@ class BotConfig:
     token: str
     public_url: str
     catch_up: timedelta
-    mini_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> "BotConfig":
@@ -93,7 +92,7 @@ class BotConfig:
         minutes = int(os.environ.get("SCHEDULE_BOT_CATCH_UP_MINUTES", "120"))
         if not 1 <= minutes <= 1440:
             raise ValueError("Catch-up must be 1–1440 minutes")
-        return cls(owner, token, url, timedelta(minutes=minutes), os.environ.get("SCHEDULE_MINI_ENABLED") == "1")
+        return cls(owner, token, url, timedelta(minutes=minutes))
 
 
 def utc_now() -> datetime:
@@ -231,7 +230,6 @@ async def run(config: BotConfig, settings: Settings, work_calendar: WorkCalendar
             meeting_requests=MeetingRequests(
                 owner.engine, owner.work_calendar, min_minutes=settings.meeting_min_minutes,
             ),
-            mini_url=f"{config.public_url.rstrip('/')}/mini/" if config.mini_enabled else None,
         )
         async with Bot(config.token, session=AiohttpSession(timeout=20)) as bot:
             await register_menu(bot, config.owner)

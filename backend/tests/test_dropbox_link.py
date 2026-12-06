@@ -7,12 +7,10 @@ import sqlite3
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from test_mini_api import private_api as private_api
 
 from app import dropbox_link as link
 from app.migration import upgrade_database
 
-API = "/schedule/api/owner/dropbox-link"
 APP_KEY = "syntheticappkey"
 PDF = "/Synthetic private folder/Planner.pdf"
 CODE = "synthetic-one-time-code"
@@ -97,30 +95,3 @@ def test_expiry_erases_secrets_and_allows_restart(database, monkeypatch, queued)
     assert replacement["id"] != started["id"]
 
 
-def test_private_api_never_echoes_code_or_invalid_body(private_api):
-    client, headers, _, _ = private_api
-    for endpoint in (API + "/start", API + "/code"):
-        assert client.post(endpoint, json={"code": CODE}).status_code == 401
-    assert client.get(API).status_code == 401
-    started = client.post(API + "/start", headers=headers, json={"app_key": APP_KEY, "path": PDF})
-    assert started.status_code == 200
-    assert started.headers["cache-control"] == "no-store"
-    job = started.json()
-    response = client.post(API + "/code", headers=headers, json={"id": job["id"], "code": CODE})
-    assert response.status_code == 200
-    assert CODE not in response.text
-    assert response.json()["status"] == "queued"
-    for payload in ({"id": job["id"], "code": [CODE]}, {"id": job["id"], "code": CODE, "extra": CODE}):
-        denied = client.post(API + "/code", headers=headers, json=payload)
-        assert denied.status_code == 422
-        assert CODE not in denied.text
-    malformed = client.post(API + "/code", headers=headers, content=CODE)
-    assert malformed.status_code == 422
-    assert CODE not in malformed.text
-    large = client.post(API + "/code", headers=headers, content=CODE * 1000)
-    assert large.status_code == 413
-    assert CODE not in large.text
-    status = client.get(API, headers=headers)
-    assert CODE not in status.text
-    assert PDF not in status.text
-    assert status.json()["status"] == "queued"

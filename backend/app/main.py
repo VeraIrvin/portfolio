@@ -1,9 +1,15 @@
 from contextlib import asynccontextmanager
 
 from alembic.runtime.migration import MigrationContext
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -13,30 +19,18 @@ from app.calendar_store import calendar_settings
 from app.config import BASE_PATH, Settings
 from app.db import Category, create_db_engine
 from app.meeting_api import meeting_router
-from app.meeting_requests import MeetingRequests
 from app.migration import current_head
-from app.mini_api import mini_router
-from app.mini_auth import MiniAuth
-from app.mini_import import import_router
-from app.owner_service import OwnerService
 from app.work_calendar import load_work_calendar
 
 MINI_PATH = f"{BASE_PATH}/mini"
 OWNER_API = f"{BASE_PATH}/api/owner"
-MINI_CSP = (
-    "default-src 'self'; script-src 'self' https://telegram.org/js/telegram-web-app.js; "
-    "connect-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "frame-ancestors https://web.telegram.org; object-src 'none'; base-uri 'none'; form-action 'none'"
-)
+MINI_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    auth = MiniAuth.from_env()
     holidays = load_work_calendar(settings.work_calendar)
     engine = create_db_engine(settings.database)
-    owner = OwnerService(settings.database, holidays)
-    meetings = MeetingRequests(engine, holidays, min_minutes=settings.meeting_min_minutes)
     head = current_head()
 
     @asynccontextmanager
@@ -44,7 +38,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
-            owner.close()
             engine.dispose()
 
     app = FastAPI(
@@ -56,9 +49,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.include_router(calendar_router(settings, engine, holidays))
     app.include_router(meeting_router(settings, engine, holidays))
-    app.include_router(auth.router())
-    app.include_router(mini_router(settings, owner, meetings, auth))
-    app.include_router(import_router(settings, auth))
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_request: Request, _exc: RequestValidationError) -> Response:
@@ -69,11 +59,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         path = request.url.path
         is_owner = path == OWNER_API or path.startswith(f"{OWNER_API}/")
         is_mini = path == MINI_PATH or path.startswith(f"{MINI_PATH}/")
-        try:
-            if is_owner and not (request.method == "POST" and path == f"{OWNER_API}/auth/telegram"):
-                auth.require(request)
-        except HTTPException as exc:
-            response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+        if is_owner:
+            response = JSONResponse(
+                {"detail": "Authentication required"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         else:
             response = await call_next(request)
         if path == BASE_PATH or path.startswith(f"{BASE_PATH}/"):
@@ -121,10 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get(f"{MINI_PATH}/")
     def mini_app() -> Response:
-        index = settings.frontend / "mini" / "index.html"
-        if not index.is_file():
-            return JSONResponse({"detail": "Mini App unavailable"}, status_code=503)
-        return FileResponse(index, media_type="text/html")
+        return PlainTextResponse("Telegram Mini App is no longer available.")
 
     assets = settings.frontend / "assets"
     if assets.is_dir():

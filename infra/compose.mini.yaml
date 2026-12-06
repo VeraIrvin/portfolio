@@ -1,21 +1,8 @@
-# Opt-in only: append after compose.yaml (and compose.production.yaml if used).
-# Use an explicit host-local --env-file; do not put the token in that file.
-# Token source: regular file, UID 10001, mode 0600; no worker/runtime directory mount.
+# Retired Mini App overlay. Retains only the shared meeting minimum for installed rollout tooling.
 services:
   schedule:
     environment:
-      SCHEDULE_MINI_ENABLED: "1"
-      OWNER_TELEGRAM_ID: ${OWNER_TELEGRAM_ID:?Set the Mini owner ID}
-      TELEGRAM_BOT_TOKEN_FILE: /run/schedule-mini/bot-token
       SCHEDULE_MEETING_MIN_MINUTES: ${SCHEDULE_MEETING_MIN_MINUTES:-5}
-    volumes:
-      - type: bind
-        source: ${SCHEDULE_MINI_TOKEN_FILE:?Set the protected Mini token file}
-        target: /run/schedule-mini/bot-token
-        read_only: true
-        bind:
-          create_host_path: false
   bot:
     environment:
-      SCHEDULE_MINI_ENABLED: "1"
       SCHEDULE_MEETING_MIN_MINUTES: ${SCHEDULE_MEETING_MIN_MINUTES:-5}

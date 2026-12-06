@@ -222,11 +222,10 @@ def test_running_bot_requires_explicit_opt_in(rollout):
     assert rollout.starts == []
 
 
-def test_explicit_bot_and_mini_are_the_only_optional_roles(rollout):
-    rollout.args.with_bot = rollout.args.with_mini = True
+def test_explicit_bot_starts_only_after_web_smoke(rollout):
+    rollout.args.with_bot = True
     rollout.activate()
     command = rollout.starts[0][1]
-    assert str(rollout.infra / 'compose.mini.yaml') in command
     assert command[-1] == 'schedule'
     assert rollout.starts[1][1][-1] == 'bot'
     smoke = next(i for i, call in enumerate(rollout.calls) if '--baseline' in call)

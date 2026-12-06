@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 root=$PWD
 caddy=$(command -v "${CADDY_BIN:-caddy}")
 uv=$(command -v "${UV:-uv}")
-test -f frontend/dist/mini/index.html
+test -f frontend/dist/index.html
 umask 077
 work=$(mktemp -d)
 app_pid= caddy_pid=
@@ -39,6 +39,9 @@ cat > "$work/proxy/site" <<'EOF'
 @existingHome path /
 handle @existingHome {
   respond "Synthetic existing site" 200
+}
+handle /assets/images/favicon.png {
+  respond "Synthetic existing favicon" 200
 }
 handle {
   respond "Synthetic existing site: not found" 404
@@ -74,6 +77,7 @@ sed "s/@SCHEDULE_PORT@/$upstream/g" "$root/infra/Caddyfile.schedule.in" > "$work
 render 'import schedule'
 "${proxy[@]}" validate --config "$work/proxy/Caddyfile" --adapter caddyfile
 "${proxy[@]}" reload --address "127.0.0.1:$admin" --config "$work/proxy/Caddyfile" --adapter caddyfile
+test "$(curl --noproxy '*' -fs "$origin/assets/images/favicon.png")" = 'Synthetic existing favicon'
 "${smoke[@]}" --baseline "$work/site.json" --publication paused
 "${app[@]}" app.calendar_admin init - < backend/examples/calendar.synthetic.json
 "${app[@]}" app.calendar_admin publish

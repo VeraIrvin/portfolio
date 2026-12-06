@@ -34,6 +34,7 @@ HELP = """Время — московское. Новые события с то
 Через полночь: /add "Название" YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM [CATEGORY]. /edit поддерживает те же полные даты.
 /cancel ID — одно событие или вхождение r:ключ:YYYY-MM-DD
 /delete — выбрать дату и удалить событие кнопкой
+/change — выбрать событие по дате и написать, что изменить
 /routine — список; /routine set KEY CATEGORY 0,2,4 HH:MM HH:MM regular|work|transfer yes|no keep|overlap|day [YYYY-MM-DD YYYY-MM-DD]
 Дни недели: 0=пн, 6=вс, для transfer укажите «-»; yes = пропускать отпуск.
 /routine cancel KEY YYYY-MM-DD — отменить серию с даты (подтверждение)
@@ -42,7 +43,7 @@ new — только новые события; future — также сущес
 /trip — список поездок; /trip YYYY-MM-DD HH:MM YYYY-MM-DD HH:MM [ID] — создать/изменить; /cancel tID — удалить
 /vacation YYYY-MM-DD YYYY-MM-DD — отпуск включительно; /vacation remove YYYY-MM-DD YYYY-MM-DD — убрать
 /undo [ID изменения] — отменить изменение с проверкой версии
-/menu — быстрые действия; /link — публичная ссылка; /mini — открыть закрытый календарь; /help — справка.
+/menu — быстрые действия; /link — публичная ссылка; /help — справка.
 /sync — состояние импорта Goodnotes; /sync reprocess — повторить разбор. /pending — карточки проверки.
 /requests [page N] — открытые заявки; /requests ID — подробности и действия.
 /requests ID counter YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM — другое время (Москва), без брони и автоматической отправки гостю.
@@ -252,6 +253,58 @@ def event_text(text: str, *, reference: date) -> EventText:
     return EventText(title, days[0] if days else None, weekday, start, end, days)
 
 
+_CHANGE_CLOCK = re.compile(rf"(?:(на|в|до)\s+)?({_INTERVAL_CLOCK})", re.I)
+_END_CLOCK = re.compile(rf"(?:закончится|заканчивается|окончание)\s+(?:в\s+)?({_INTERVAL_CLOCK})", re.I)
+
+
+def event_change(text: str, entry: OwnerEntry, *, reference: date) -> Move:
+    original = entry.timing.event
+    old_start = original.start.astimezone(MOSCOW)
+    title = category = None
+    details = []
+    for line in text.splitlines():
+        if match := re.fullmatch(r"\s*(название|категория)\s*[:–—-]\s*(.+)", line, re.I):
+            if match[1].casefold() == "название":
+                title = match[2].strip()
+            else:
+                category = match[2].strip()
+        else:
+            details.append(line)
+    value = " ".join(" ".join(details).strip().rstrip(".!?").split())
+    if rename := re.fullmatch(r"переименуй(?:те)?\s+в\s+(.+)", value, re.I):
+        title, value = rename[1], ""
+    else:
+        value = re.sub(r"^(?:перенеси(?:те)?|передвинь(?:те)?)\s+", "", value, flags=re.I)
+    remaining, days, weekday = _date_fields(value, reference)
+    start_clock = end_clock = None
+    if ending := _END_CLOCK.fullmatch(remaining.strip()):
+        end_clock = _spoken_clock(ending[1])
+    elif single := _CHANGE_CLOCK.fullmatch(remaining.strip()):
+        if (single[1] or "").casefold() == "до":
+            end_clock = _spoken_clock(single[2])
+        else:
+            start_clock = _spoken_clock(single[2])
+    else:
+        fields = event_text(value, reference=reference)
+        if fields.title:
+            raise OwnerError("Напишите новую дату или время. Для названия: «переименуй в …».")
+        start_clock, end_clock = fields.start, fields.end
+    if len(days) > 1:
+        raise OwnerError("Укажите одну новую дату.")
+    day = days[0] if days else old_start.date()
+    if weekday is not None and not days:
+        day = reference + timedelta(days=(weekday - reference.weekday()) % 7)
+    begin = local_at(day, start_clock or old_start.time())
+    finish = local_at(day, end_clock) if end_clock is not None else begin + (original.end - original.start)
+    if finish <= begin:
+        raise OwnerError("Окончание должно быть позже начала.")
+    title = None if title == entry.title else title
+    category = None if category == entry.category else category
+    if begin == original.start and finish == original.end and title is None and category is None:
+        raise OwnerError("Ничего не изменилось. Напишите новую дату, время или название.")
+    return Move(entry.ref, Times(begin, finish), title, category)
+
+
 def _named_events(fields: EventText, title: str, today: date,
                   categories: tuple[OwnerCategory, ...]) -> tuple[AddEvent, ...]:
     category = _category(title, categories)
@@ -297,7 +350,7 @@ def _parse(text: str, now: datetime, categories: tuple[OwnerCategory, ...], entr
     if command == "/add" and not (len(args) >= 4 and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?", args[2])):
         return _parse(text.partition(" ")[2], now, categories, entries)
     if command.startswith("/"):
-        if command in {"/start", "/help", "/today", "/month", "/link", "/mini", "/delete"}:
+        if command in {"/start", "/help", "/today", "/month", "/link", "/delete", "/change"}:
             return Parsed(query=(command[1:],))
         if command in {"/pending", "/sync", "/requests"}:
             return Parsed(query=(command[1:], *args[1:]))
