@@ -4,7 +4,6 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts ./
 COPY frontend/src ./src
-COPY frontend/mini ./mini
 RUN npm run build
 
 FROM docker.io/library/python:3.14-slim-bookworm AS backend-deps
